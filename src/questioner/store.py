@@ -13,6 +13,8 @@
   what "Save to Notes" will use.
 - covr_exports: answers sent to Covr's memory (which report item, Covr's fact id), so nothing is
   sent twice. A session's `covr_draft` (JSON) holds Claude's suggested versions for the review screen.
+- notes_exports: what was saved to MyHub Notes (a topic segment, or the whole session as segment NULL).
+- meta: the revision counter, and `open_session` (a session the CLI asked the UI to open).
 
 One connection shared across threads behind a lock. Every write bumps a revision counter; the UI
 polls it to notice changes made by background jobs.
@@ -121,6 +123,13 @@ CREATE TABLE IF NOT EXISTS covr_exports (
   sent_at TEXT NOT NULL,
   UNIQUE(session_id, item)
 );
+CREATE TABLE IF NOT EXISTS notes_exports (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  segment_idx INTEGER,                       -- the topic segment's idx; NULL = the whole session
+  topic TEXT NOT NULL,                       -- the note it went to
+  saved_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -147,6 +156,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "input_device": "",          # microphone name; "" = the system default
     "auto_end_seconds": 15,      # this much silence after you've spoken ends your turn
     "covr_dir": "",              # Covr's folder; "" = settings.default_covr_dir()
+    "tts_engine": "browser",     # browser (speechSynthesis) | piper (local neural voices, tts.py)
+    "piper_voice": "en_GB-alba-medium",
 }
 
 SPACE_JSON = ("modes", "rubric", "focus_areas")
@@ -203,6 +214,14 @@ class Store:
             self.db.execute("UPDATE meta SET value = value + 1 WHERE key = 'revision'")
             self.db.commit()
             return cur.lastrowid or 0
+
+    def meta(self, key: str) -> int:
+        r = self.one("SELECT value FROM meta WHERE key = ?", (key,))
+        return int(r["value"]) if r else 0
+
+    def set_meta(self, key: str, value: int) -> None:
+        self.write("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                   (key, int(value)))
 
     def revision(self) -> int:
         r = self.one("SELECT value FROM meta WHERE key = 'revision'")
@@ -381,6 +400,14 @@ class Store:
         self.write("INSERT OR REPLACE INTO covr_exports(session_id, item, question, answer, scope, application_id,"
                    " fact_id, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    (session_id, item, question, answer, scope, application_id, fact_id, now()))
+
+    # -- Notes exports ---------------------------------------------------------------------------
+    def notes_exports(self, session_id: int) -> list[dict[str, Any]]:
+        return self.all("SELECT * FROM notes_exports WHERE session_id = ? ORDER BY id", (session_id,))
+
+    def add_notes_export(self, session_id: int, segment_idx: int | None, topic: str) -> None:
+        self.write("INSERT INTO notes_exports(session_id, segment_idx, topic, saved_at) VALUES (?, ?, ?, ?)",
+                   (session_id, segment_idx, topic, now()))
 
     # -- segments (topics) ---------------------------------------------------------------------
     def segments(self, session_id: int) -> list[dict[str, Any]]:

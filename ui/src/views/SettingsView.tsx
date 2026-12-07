@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import { Speaker, isOnline, onVoices, pickVoice } from "../speech";
-import type { CovrStatus, Settings, SystemInfo, VoiceInfo } from "../types";
+import type { CovrStatus, Settings, SystemInfo, TtsInfo, VoiceInfo } from "../types";
 import { ErrorNote, PageHead } from "../ui";
 
 export function SettingsView({ shell }: { shell: Shell }) {
@@ -14,14 +14,23 @@ export function SettingsView({ shell }: { shell: Shell }) {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [covr, setCovr] = useState<CovrStatus | null>(null);
+  const [ttsInfo, setTtsInfo] = useState<TtsInfo | null>(null);
 
   useEffect(() => {
     api.system().then(setSys, (e) => setError(String(e.message ?? e)));
     api.voice().then(setVinfo, () => undefined);
     api.covr().then(setCovr, () => undefined);
+    api.tts().then(setTtsInfo, () => undefined);
     return onVoices(setVoiceList);
   }, [api]);
 
+  // While a Piper voice downloads or loads, keep its status fresh.
+  const piperBusy = ttsInfo?.voices.some((v) => v.status === "downloading" || v.status === "loading");
+  useEffect(() => {
+    if (!piperBusy) return;
+    const t = window.setInterval(() => api.tts().then(setTtsInfo, () => undefined), 1000);
+    return () => window.clearInterval(t);
+  }, [api, piperBusy]);
   if (!s) return null;
   const set = (patch: Partial<Settings>) => setS({ ...s, ...patch });
   const save = async () => {
@@ -41,6 +50,9 @@ export function SettingsView({ shell }: { shell: Shell }) {
     const sp = new Speaker();
     sp.voice = s.voice;
     sp.rate = s.speech_rate;
+    sp.engine = s.tts_engine;
+    sp.piperVoice = s.piper_voice;
+    sp.synth = api.ttsSpeak;
     sp.say("Hi, thanks for coming in today. Could you start by telling me a little about yourself?");
   };
   const english = voiceList.filter((v) => v.lang.toLowerCase().startsWith("en"));
@@ -162,9 +174,48 @@ export function SettingsView({ shell }: { shell: Shell }) {
           <input type="checkbox" checked={s.speak_replies} onChange={(e) => set({ speak_replies: e.target.checked })} />
           Read Claude's replies aloud
         </label>
+        <div className="qst-seg qst-mt" role="radiogroup" aria-label="Voice engine">
+          <button className={s.tts_engine === "browser" ? "on" : ""} aria-pressed={s.tts_engine === "browser"} onClick={() => set({ tts_engine: "browser" })}>
+            Windows voices
+          </button>
+          <button className={s.tts_engine === "piper" ? "on" : ""} aria-pressed={s.tts_engine === "piper"} onClick={() => set({ tts_engine: "piper" })} disabled={ttsInfo ? !ttsInfo.available : false}>
+            Natural voices (Piper)
+          </button>
+        </div>
+        {s.tts_engine === "piper" && ttsInfo && (
+          <div className="qst-mt">
+            <label>
+              Piper voice
+              <select value={s.piper_voice} onChange={(e) => set({ piper_voice: e.target.value })}>
+                {ttsInfo.voices.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                    {v.status === "missing" ? " · not downloaded" : v.status === "downloading" ? " · downloading…" : v.status === "error" ? " · failed" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {(() => {
+              const v = ttsInfo.voices.find((x) => x.id === s.piper_voice);
+              if (!v) return null;
+              return (
+                <p className="qst-small qst-mt">
+                  {v.status === "missing" && (
+                    <button className="qst-small" onClick={() => api.ttsPrepare(v.id).then(() => api.tts().then(setTtsInfo), (e) => setError(String(e.message ?? e)))}>
+                      Download this voice (about 63 MB)
+                    </button>
+                  )}
+                  {(v.status === "downloading" || v.status === "loading") && <span className="qst-muted">{v.status === "downloading" ? "Downloading…" : "Loading…"}</span>}
+                  {(v.status === "ready" || v.status === "loaded") && <span className="qst-muted">Downloaded. It speaks on this PC: nothing is sent anywhere.</span>}
+                  {v.status === "error" && <span className="qst-danger-text">{v.error}</span>}
+                </p>
+              );
+            })()}
+          </div>
+        )}
         <div className="qst-form-grid qst-mt">
           <label>
-            Voice
+            {s.tts_engine === "piper" ? "Windows voice (used if Piper can't speak)" : "Voice"}
             <select value={s.voice} onChange={(e) => set({ voice: e.target.value })}>
               <option value="">Automatic{auto ? ` (${auto.name})` : ""}</option>
               {english.map((v) => (
@@ -184,7 +235,7 @@ export function SettingsView({ shell }: { shell: Shell }) {
           Test voice
         </button>
         <p className="qst-muted qst-small qst-mt">
-          Automatic uses a voice installed on this PC. Voices marked "online" sound more natural but send what Claude says to Microsoft's speech service; pick one only if you're happy with that.
+          Natural voices (Piper) are neural voices that run on this PC: each is downloaded once to {ttsInfo?.folder ?? "the models folder"}. Windows voices: Automatic uses one installed on this PC. Voices marked "online" send what Claude says to Microsoft's speech service; pick one only if you're happy with that.
         </p>
       </section>
 

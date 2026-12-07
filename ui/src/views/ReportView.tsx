@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import type { Delivery as DeliveryStats, Job, ReportItem, SessionDetail, Turn } from "../types";
+import { NotesPanel } from "./NotesPanel";
 import { ErrorNote, JobPanel, MODE_NAMES, PageHead, Score, Spinner, dateTime, slot } from "../ui";
 
 export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessionId: number; onReopen: () => void }) {
@@ -173,7 +174,7 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
           {segments.length > 0 && (
             <section className="qst-card">
               <h2>Topics</h2>
-              <p className="qst-muted qst-small">The session by topic. These are what "Save to Notes" will send to MyHub Notes.</p>
+              <p className="qst-muted qst-small">The session by topic, ready to keep in MyHub Notes.</p>
               <div className="qst-topics">
                 {segments.map((s) => (
                   <div key={s.id} className="qst-topic">
@@ -194,6 +195,7 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
                   </div>
                 ))}
               </div>
+              <NotesPanel sessionId={sessionId} segments={segments} exports={d.notes_exports} defaultTopic={session.space_name || "Practice"} onSaved={() => (load(), shell.changed())} />
             </section>
           )}
         </>

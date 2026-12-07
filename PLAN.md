@@ -129,5 +129,8 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
 4. ✅ **Covr** (2026-12-07): `covr --json` CLI in Covr (applications, application, facts add with source
    `practice`), Send to Covr review screen (said / Claude's version with new words highlighted / yours, general
    or one application, each answer once), start from a Covr application (advert, research, CV → resources).
-5. **History**: past sessions, progress across sessions per space and rubric.
-6. Later: Save to Notes, Piper voices, a Claude Code skill ("practise an interview for the Monzo job").
+5. ✅ **History** (2026-12-07): past sessions with space/mode filters and search; Progress page per space
+   (overall score, rubric criteria and delivery over time, table view, latest advice).
+6. ✅ **Notes, voices, skill** (2026-12-07): Save to Notes through MyHub's inbox (per topic or whole session);
+   Piper voices (local, ~0.3 s a sentence, Web Audio playback, browser fallback); the `questioner` CLI and
+   Claude Code skill (`install-skill`), with `prepare` handing the session to the open app.

@@ -33,6 +33,16 @@ itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (
   its database. Facts go in with source `practice`; `covr_exports` records each sent report item so nothing
   goes twice. Covr drafts (`prompts.CovrDraft`) use only the user's words: no placeholders, nothing added.
   Tests fake the CLI runner (test_covr.py); smoke runs set COVR_DATA_DIR to a scratch folder, never .covr_data.
+- Notes only through MyHub's inbox (`notes.py`: HUB_NOTES_INBOX, write .tmp then rename to .json; HUB_NOTES_DIR
+  read-only for topic titles). `notes_exports` records what went where. Standalone there's no inbox: say so.
+- Piper (`tts.py`): voices download on demand to models_dir()/piper; sessions are built with 4 intra-op
+  threads and no spinning (the default per-core spinning pool slowed Piper 30x while Whisper re-checked).
+  The UI plays WAV with Web Audio (not <audio>/blob URLs: hubcontract's CSP stays as is) and falls back to
+  speechSynthesis per sentence. Tests use a fake loader/downloader.
+- The `questioner` CLI (`cli.py`) and `skill.md` change together (tests/test_cli.py), then re-run
+  `uv run questioner install-skill`. `prepare` stores the session and sets meta `open_session`; the UI
+  opens it from /api/status and clears it (POST /api/open-session/done). Shared logic is in `actions.py`.
+- Progress (`progress.py`) only reads stored reports and delivery: nothing new is asked of Claude.
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
 - Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).

@@ -34,8 +34,24 @@ placeholders; words that aren't in what you said are highlighted), and your vers
 "every application" or one application and send them. They arrive in Covr's Memory as facts from a
 practice interview, and each answer is sent only once. Questioner only uses Covr's `covr --json` command line.
 
-**Status**: steps 1 to 4 of [PLAN.md](PLAN.md) are done (typed sessions, voice, spaces, Covr). Progress
-across sessions and saving topics to MyHub Notes come next.
+**Progress** (sidebar): per space, your overall score, each rubric criterion and your measured delivery
+(words per answer, pace, filler words, thinking time) across sessions, with a table view and the advice
+from your latest report. Past sessions can be filtered by space and mode, or searched.
+
+**Save to Notes** (on a report, inside MyHub): each topic of the session, or the whole session, is added
+as a section to a MyHub note you name (existing topic notes are suggested). It goes through MyHub's
+notes inbox (`HUB_NOTES_INBOX`), so it works even if Questioner closes straight after.
+
+**Natural voices** (Settings → Claude's voice): Piper neural voices synthesised on this PC (about 63 MB
+each, downloaded once). A sentence takes about 0.3 s. If Piper can't speak, the Windows voice takes over.
+
+**From Claude Code**: `uv run questioner install-skill` (once) teaches Claude Code to set up sessions,
+for example "practise an interview for the Monzo job" or "quiz me on hydroponics nutrients". It can also
+answer "how are my interviews going?". It uses the `questioner` CLI (JSON output: `spaces`, `sessions`,
+`report`, `progress`, `covr-applications`, `prepare`), and the open Questioner window switches to the
+session it prepared.
+
+**Status**: all six steps of [PLAN.md](PLAN.md) are done.
 
 ```
 src/questioner/
@@ -48,10 +64,14 @@ src/questioner/
   store.py       SQLite: spaces, resources, sessions, turns, segments (topics), Covr exports, settings
   voice.py       microphone (backend) + local Whisper: phrases while you talk, background re-check
   covr.py        Covr's `covr --json` CLI: applications, one application, add practice facts
+  actions.py     start a session / import a Covr application (shared by the API and the CLI)
+  progress.py    scores, rubric and delivery over time;  notes.py  Save to Notes (MyHub inbox)
+  tts.py         Piper voices (download, load, one sentence -> WAV)
+  cli.py         `questioner ... --json` for Claude Code;  skill.md  the skill install-skill writes
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
   api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
-ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Space, New space, History, Settings;
+ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Progress, Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
 manifest.json    hub contract v1
 ```
@@ -113,7 +133,7 @@ This works the same way as Covr and the other modules (`hubcontract.py` is a ver
 - Loopback only, with `/health` open and the token required on everything else (`X-Hub-Token` header only).
 - CORS and framing are allowed only from `HUB_ORIGIN`. Security headers are sent, and `/docs` only appears
   with `--dev`.
-- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>` or
+- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>`, `progress`, `progress:<space id>` or
   `session:<id>`.
 - The desktop app uses port 47621 (`QUESTIONER_GUI_PORT`). Data lives in `.questioner_data/`
   (`QUESTIONER_DATA_DIR`).

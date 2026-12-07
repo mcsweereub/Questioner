@@ -13,11 +13,11 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import APP_ID, claude, covr, extract, prompts, report, voice
+from .. import APP_ID, actions, claude, covr, extract, notes, progress, prompts, report, tts, voice
 from .. import settings as paths
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs, QueueFull
@@ -49,6 +49,8 @@ class SettingsIn(Strict):
     input_device: str | None = Field(default=None, max_length=200)
     auto_end_seconds: int | None = Field(default=None, ge=5, le=60)
     covr_dir: str | None = Field(default=None, max_length=400)
+    tts_engine: Literal["browser", "piper"] | None = None
+    piper_voice: str | None = Field(default=None, pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
 
 
 class RubricIn(Strict):
@@ -164,6 +166,25 @@ class CovrSendIn(Strict):
     application_id: int | None = Field(default=None, ge=1)
 
 
+class NoteItem(Strict):
+    segment_idx: int | None = Field(default=None, ge=1, le=200)  # None = the whole session
+    topic: str = Field(min_length=1, max_length=120)
+
+
+class NotesIn(Strict):
+    items: list[NoteItem] = Field(min_length=1, max_length=50)
+
+
+class SpeakIn(Strict):
+    text: str = Field(min_length=1, max_length=2000)
+    voice: str = Field(pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
+    rate: float = Field(default=1.0, ge=0.7, le=1.4)
+
+
+class VoiceIdOnly(Strict):
+    voice: str = Field(pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
+
+
 class SessionPatch(Strict):
     title: str = Field(min_length=1, max_length=120)
 
@@ -177,7 +198,7 @@ def _decode(b64: str) -> bytes:
 
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
                static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
-               speech: voice.Voice | None = None, covr_app: covr.Covr | None = None):
+               speech: voice.Voice | None = None, covr_app: covr.Covr | None = None, piper: tts.Piper | None = None):
     """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
     manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
     one with a fake microphone and transcriber). `covr_app`: Covr's CLI (tests pass one with a fake runner)."""
@@ -185,6 +206,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     job_runner = jobs or Jobs()
     calls = live or Live(store)
     mic = speech or voice.Voice()
+    synth = piper or tts.Piper()
     cv_link = covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or ""))
 
     @asynccontextmanager
@@ -237,7 +259,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     def session_detail(s: dict[str, Any]) -> dict[str, Any]:
         return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
                 "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
-                "covr_exports": store.covr_exports(s["id"]),
+                "covr_exports": store.covr_exports(s["id"]), "notes_exports": store.notes_exports(s["id"]),
                 "space": store.space(s["space_id"]) if s.get("space_id") else None}
 
     @app.get("/health")
@@ -255,7 +277,21 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         return {"app": APP_ID, "version": version("questioner"), "revision": store.revision(), "counts": counts,
                 "jobs": job_runner.active(), "settings": s,
                 "turn_model": claude.choose_turn_model(s.get("turn_model")),
-                "report_model": claude.choose_model(s.get("report_model")), "hub_model": claude.hub_model()}
+                "report_model": claude.choose_model(s.get("report_model")), "hub_model": claude.hub_model(),
+                "open_session": store.meta("open_session") or None}
+
+    @app.post("/api/open-session/done")
+    def open_session_done() -> dict[str, Any]:
+        """The UI opened the session the CLI asked for (`questioner prepare`): clear the request."""
+        if store.meta("open_session"):
+            store.set_meta("open_session", 0)
+        return {"ok": True}
+
+    @app.get("/api/progress")
+    def get_progress(space_id: int | None = None) -> dict[str, Any]:
+        if space_id is not None:
+            space_or_404(space_id)
+        return progress.progress(store, space_id)
 
     @app.get("/api/system")
     def system() -> dict[str, Any]:
@@ -389,19 +425,10 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions")
     def start_session(body: SessionIn) -> dict[str, Any]:
         space = space_or_404(body.space_id)
-        if body.mode not in space["modes"]:
-            raise HTTPException(422, "This space doesn't offer that mode.")
-        own = {r["id"]: r for r in store.resources(space["id"])}
-        chosen = [own[i] for i in body.resource_ids if i in own]
-        setup = body.model_dump(exclude={"space_id", "mode"})
-        setup["resource_ids"] = [r["id"] for r in chosen]
-        setup["focus"] = [f.strip()[:80] for f in setup["focus"] if f.strip()]
-        settings = store.settings()
-        system = prompts.conversation_system(space, body.mode, setup, chosen, spelling=settings.get("spelling", "british"),
-                                             name=settings.get("name", ""))
-        turn_model = claude.choose_turn_model(space.get("turn_model"), settings.get("turn_model"))
-        title = f"{space['name']} · {MODES[body.mode].name}"
-        s = store.add_session(space=space, mode=body.mode, setup=setup, system=system, turn_model=turn_model, title=title)
+        try:
+            s = actions.create_session(store, space, body.mode, body.model_dump(exclude={"space_id", "mode"}))
+        except actions.ActionError as e:
+            raise HTTPException(422, "This space doesn't offer that mode.") from e
         calls.warm(s)
         return session_detail(s)
 
@@ -512,26 +539,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         """A Covr application's job advert, company research and CV become resources of the space
         (updated in place if imported before), ready to tick for a mock interview."""
         space = space_or_404(body.space_id)
-        data = covr_call(cv_link.application, body.application_id)
-        a, cv = data.get("application") or {}, data.get("cv") or {}
-        role, company = (a.get("role") or "").strip(), (a.get("company") or "").strip()
-        label = " at ".join(x for x in (role, company) if x) or f"Covr application {body.application_id}"
-        wanted = [(f"Job advert: {label}", a.get("jd") or ""),
-                  (f"Company research: {company or label}", a.get("company_brief") or ""),
-                  (f"CV: {cv.get('title') or 'from Covr'}", cv.get("text") or "")]
-        existing = {r["title"]: r for r in store.resources(space["id"])}
-        out = []
-        for title, text in wanted:
-            text = text.strip()[:200_000]
-            if not text:
-                continue
-            title = title[:200]
-            if title in existing:
-                out.append(store.update_resource(existing[title]["id"], {"text": text}))
-            else:
-                out.append(store.add_resource(space["id"], title, text, filename="Covr"))
-        context = label + (f", {a['location'].strip()}" if (a.get("location") or "").strip() else "")
-        return {"resources": out, "context": context, "application": {"id": body.application_id, "label": label}}
+        return covr_call(actions.import_covr_application, store, cv_link, space, body.application_id)
 
     def answer_items(s: dict[str, Any]) -> list[dict[str, Any]]:
         """The report's answers with the user's exact words (only items where they said something)."""
@@ -595,6 +603,74 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             store.add_covr_export(session_id, i.item, i.question.strip(), i.answer.strip(), scope=body.scope,
                                   application_id=app_id, fact_id=f.get("id"))
         return {"covr_exports": store.covr_exports(s["id"])}
+
+    # -- MyHub Notes ----------------------------------------------------------------------------------
+    @app.get("/api/notes")
+    def notes_status() -> dict[str, Any]:
+        return notes.status()
+
+    @app.post("/api/sessions/{session_id}/notes")
+    def save_notes(session_id: int, body: NotesIn) -> dict[str, Any]:
+        """Each item appends a section to a MyHub note (topic): one topic segment, or the whole session."""
+        s = session_or_404(session_id)
+        if not s.get("report"):
+            raise HTTPException(409, "Write the report first: the topics come from it.")
+        if not notes.inbox():
+            raise HTTPException(503, notes.status()["reason"])
+        segs = {g["idx"]: g for g in store.segments(session_id)}
+        space_tag = notes.tag(s.get("space_name") or "")
+        reqs, done = [], []
+        for it in body.items:
+            topic = it.topic.strip()
+            if it.segment_idx is None:
+                title, md = s["title"], notes.session_markdown(s, list(segs.values()))
+                tags = sorted({space_tag, "practice"} - {""})
+            else:
+                g = segs.get(it.segment_idx)
+                if not g:
+                    raise HTTPException(422, f"No topic {it.segment_idx} in this session.")
+                title, md = g["title"], notes.segment_markdown(g, s)
+                tags = sorted(({notes.tag(t) for t in g.get("tags") or []} | {space_tag}) - {""})[:6]
+            reqs.append({"action": "append", "topic": topic, "title": title, "markdown": md, "tags": tags,
+                         "folder": "Topics", "date": s["started_at"][:10]})
+            done.append((it.segment_idx, topic))
+        try:
+            notes.send(reqs)
+        except OSError as e:
+            raise HTTPException(503, f"Couldn't write to the notes inbox: {e}") from e
+        for idx, topic in done:
+            store.add_notes_export(session_id, idx, topic)
+        return {"notes_exports": store.notes_exports(session_id)}
+
+    # -- Claude's voice: Piper (local neural voices) ------------------------------------------------
+    @app.get("/api/tts")
+    def tts_info() -> dict[str, Any]:
+        ok, why = tts.available()
+        return {"available": ok, "reason": why, "voices": synth.info(), "default": tts.DEFAULT_VOICE,
+                "folder": str(synth.folder())}
+
+    @app.post("/api/tts/prepare")
+    def tts_prepare(body: VoiceIdOnly) -> dict[str, Any]:
+        ok, why = tts.available()
+        if not ok:
+            raise HTTPException(503, why)
+        try:
+            synth.prepare(body.voice)
+        except tts.TtsError as e:
+            raise HTTPException(422, str(e)) from e
+        return {"status": synth.status(body.voice)}
+
+    @app.post("/api/tts/speak")
+    def tts_speak(body: SpeakIn) -> Response:
+        """One sentence as WAV (the UI plays it with the Web Audio API)."""
+        ok, why = tts.available()
+        if not ok:
+            raise HTTPException(503, why)
+        try:
+            audio = synth.synth(body.voice, body.text, body.rate)
+        except tts.TtsError as e:
+            raise HTTPException(422, str(e)) from e
+        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     # -- voice: microphone + local speech recognition --------------------------------------------
     @app.get("/api/voice")

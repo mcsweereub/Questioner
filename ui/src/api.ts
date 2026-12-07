@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Catalogue, CovrApplication, CovrExport, CovrStatus, Job, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
+import type { Catalogue, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -129,6 +129,23 @@ export function createApi(base: string, token?: string) {
     covrDraft: (sessionId: number) => call<JobRes>("POST", `/api/sessions/${sessionId}/covr/draft`),
     covrSend: (sessionId: number, body: { items: { item: number; question: string; answer: string }[]; scope: "general" | "application"; application_id?: number | null }) =>
       call<{ covr_exports: CovrExport[] }>("POST", `/api/sessions/${sessionId}/covr/send`, body),
+
+    progress: (spaceId?: number) => get<Progress>("/api/progress", { space_id: spaceId }),
+    openSessionDone: () => call<{ ok: boolean }>("POST", "/api/open-session/done"),
+    notes: () => get<NotesStatus>("/api/notes"),
+    saveNotes: (sessionId: number, items: { segment_idx: number | null; topic: string }[]) =>
+      call<{ notes_exports: NotesExport[] }>("POST", `/api/sessions/${sessionId}/notes`, { items }),
+    tts: () => get<TtsInfo>("/api/tts"),
+    ttsPrepare: (voice: string) => call<{ status: string }>("POST", "/api/tts/prepare", { voice }),
+    ttsSpeak: async (text: string, voice: string, rate: number): Promise<ArrayBuffer> => {
+      const r = await fetch(`${base}/api/tts/speak`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text.slice(0, 2000), voice, rate }),
+      });
+      if (!r.ok) throw new Error(await errorText(r));
+      return r.arrayBuffer();
+    },
 
     job: (id: string) => get<{ job: Job }>(`/api/jobs/${id}`),
     cancelJob: (id: string) => call<{ ok: boolean }>("POST", `/api/jobs/${id}/cancel`),

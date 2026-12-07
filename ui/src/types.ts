@@ -15,6 +15,8 @@ export interface Settings {
   input_device: string;
   auto_end_seconds: number;
   covr_dir: string;
+  tts_engine: "browser" | "piper";
+  piper_voice: string;
 }
 
 export interface VoiceInfo {
@@ -80,6 +82,7 @@ export interface Status {
   turn_model: string;
   report_model: string;
   hub_model: string | null;
+  open_session: number | null;
 }
 
 export interface SystemInfo {
@@ -240,6 +243,55 @@ export interface CovrExport {
   sent_at: string;
 }
 
+export interface NotesExport {
+  id: number;
+  segment_idx: number | null;
+  topic: string;
+  saved_at: string;
+}
+
+export interface NotesStatus {
+  available: boolean;
+  reason: string;
+  topics: string[];
+}
+
+export interface PiperVoice {
+  id: string;
+  label: string;
+  status: "missing" | "downloading" | "loading" | "ready" | "loaded" | "error";
+  error: string;
+}
+
+export interface TtsInfo {
+  available: boolean;
+  reason: string;
+  voices: PiperVoice[];
+  default: string;
+  folder: string;
+}
+
+export interface ProgressPoint {
+  id: number;
+  space_id: number | null;
+  space_name: string;
+  title: string;
+  mode: ModeKey;
+  started_at: string;
+  minutes: number | null;
+  score: number | null;
+  rubric: Record<string, number>;
+  answers: number;
+  delivery: { avg_words: number | null; wpm: number | null; fillers_per_100: number | null; avg_lead_seconds: number | null };
+}
+
+export interface Progress {
+  points: ProgressPoint[];
+  criteria: string[];
+  summary: { sessions: number; answers: number; minutes: number; avg_score: number | null; early_avg: number | null; recent_avg: number | null; window: number };
+  latest: { id: number; title: string; started_at: string; improvements: string[]; next_steps: string[] } | null;
+}
+
 export interface CovrStatus {
   available: boolean;
   reason: string;
@@ -286,6 +338,7 @@ export interface SessionDetail {
   turns: Turn[];
   segments: Segment[];
   covr_exports: CovrExport[];
+  notes_exports: NotesExport[];
   busy: boolean;
   jobs: Job[];
   space: Space | null;

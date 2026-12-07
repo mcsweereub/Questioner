@@ -54,9 +54,17 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
     sp.voice = settings?.voice ?? "";
     sp.rate = settings?.speech_rate ?? 1;
     sp.enabled = voiceOn;
+    sp.engine = settings?.tts_engine ?? "browser";
+    sp.piperVoice = settings?.piper_voice ?? "";
+    sp.synth = api.ttsSpeak;
+    sp.prime();
     sp.onStart = () => setSpeaking(true);
     sp.onIdle = () => setSpeaking(false);
-  }, [settings?.voice, settings?.speech_rate, voiceOn]);
+  }, [api, settings?.voice, settings?.speech_rate, settings?.tts_engine, settings?.piper_voice, voiceOn]);
+  // Piper: load the voice now, so the first sentence doesn't wait for it.
+  useEffect(() => {
+    if (settings?.tts_engine === "piper" && settings.piper_voice) api.ttsPrepare(settings.piper_voice).catch(() => undefined);
+  }, [api, settings?.tts_engine, settings?.piper_voice]);
   useEffect(() => {
     const sp = speaker.current;
     return () => sp.cancel();

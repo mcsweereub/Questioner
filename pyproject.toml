@@ -9,6 +9,7 @@ dependencies = [
     "faster-whisper>=1.2.1",
     "httpx>=0.28.1",
     "numpy>=2.5.5",
+    "piper-tts>=1.9.0",
     "pypdf>=5.0",
     "python-docx>=1.1",
     "pywebview>=5.3",
@@ -17,6 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
+questioner = "questioner.cli:main"
 questioner-api = "questioner.api.serve:main"
 questioner-gui = "questioner.desktop:main"
 

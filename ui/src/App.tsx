@@ -7,12 +7,13 @@ import { CovrView } from "./views/CovrView";
 import { HistoryView } from "./views/HistoryView";
 import { HomeView } from "./views/HomeView";
 import { NewSpaceView } from "./views/NewSpaceView";
+import { ProgressView } from "./views/ProgressView";
 import { ReportView } from "./views/ReportView";
 import { SettingsView } from "./views/SettingsView";
 import { SetupView } from "./views/SetupView";
 import { SpaceView } from "./views/SpaceView";
 
-export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr";
+export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr" | "progress";
 
 /** Shared across views. `version` bumps whenever data changes (here, or when a background job
  *  finishes, noticed by polling the backend), so every view reloads. */
@@ -28,8 +29,8 @@ export interface Shell {
 }
 
 const POLL_MS = 3000;
-const LINKED = /^(space|setup|session|covr):(\d+)$/;
-const PLAIN: View[] = ["home", "history", "settings", "new-space"];
+const LINKED = /^(space|setup|session|covr|progress):(\d+)$/;
+const PLAIN: View[] = ["home", "history", "progress", "settings", "new-space"];
 
 export function App({ navigate, initialView }: { navigate?: (appId: string, path: string) => void; initialView?: string }) {
   const api = useApi();
@@ -43,6 +44,7 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
   const [version, setVersion] = useState(0);
   const rev = useRef<number | null>(null);
   const active = useRef<string>("");
+  const handled = useRef<number | null>(null);
 
   const changed = useCallback(() => {
     api.status().then((s) => {
@@ -68,6 +70,14 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
           if ((rev.current !== null && s.revision !== rev.current) || (active.current && ids !== active.current)) setVersion((v) => v + 1);
           rev.current = s.revision;
           active.current = ids;
+          // `questioner prepare` (Claude Code) asked for a session to be shown.
+          if (s.open_session && s.open_session !== handled.current) {
+            handled.current = s.open_session;
+            setId(s.open_session);
+            setView("session");
+            setVersion((v) => v + 1);
+            api.openSessionDone().catch(() => undefined);
+          }
         },
         (e) => alive && setError(String(e?.message ?? e)),
       );
@@ -124,6 +134,9 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
             Past sessions
             {status ? <span className="qst-nav-n">{status.counts.sessions}</span> : null}
           </button>
+          <button className={view === "progress" ? "on" : ""} aria-current={view === "progress" ? "page" : undefined} onClick={() => shell.go("progress")}>
+            Progress
+          </button>
         </div>
         <div className="qst-nav-section">Spaces</div>
         <ul className="qst-nav-spaces" aria-label="Spaces">
@@ -175,6 +188,7 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
             {view === "space" && id != null && <SpaceView key={id} shell={shell} spaceId={id} />}
             {view === "setup" && id != null && <SetupView key={id} shell={shell} spaceId={id} />}
             {view === "session" && id != null && <SessionView key={id} shell={shell} sessionId={id} />}
+            {view === "progress" && <ProgressView key={id ?? "all"} shell={shell} spaceId={id} />}
             {view === "covr" && id != null && <CovrView key={id} shell={shell} sessionId={id} />}
           </>
         )}
