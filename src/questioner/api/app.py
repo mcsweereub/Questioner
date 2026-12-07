@@ -1,0 +1,441 @@
+"""Questioner's local API (hub backend contract v1: loopback only, /health open, token on the rest)."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+from collections.abc import Iterator
+from contextlib import asynccontextmanager
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from .. import APP_ID, claude, extract, prompts, report
+from .. import settings as paths
+from ..hubcontract import HubGuard, SecurityHeaders
+from ..jobs import Job, JobError, Jobs, QueueFull
+from ..live import Busy, Live
+from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
+from ..store import Store, now
+
+MODEL = r"^([A-Za-z0-9._:\[\]-]{1,100})?$"
+ModeKey = Literal["interview", "discussion", "teach", "quiz", "pitch", "think_aloud"]
+Short = Field(max_length=200)
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SettingsIn(Strict):
+    turn_model: str | None = Field(default=None, pattern=MODEL)
+    report_model: str | None = Field(default=None, pattern=MODEL)
+    spelling: Literal["british", "american"] | None = None
+    speak_replies: bool | None = None
+    voice: str | None = Field(default=None, max_length=200)
+    speech_rate: float | None = Field(default=None, ge=0.7, le=1.4)
+    name: str | None = Field(default=None, max_length=80)
+
+
+class RubricIn(Strict):
+    name: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=300)
+
+
+class SpaceIn(Strict):
+    name: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=400)
+    persona: str = Field(default="", max_length=2000)
+    modes: list[ModeKey] = Field(min_length=1, max_length=6)
+    default_mode: ModeKey | None = None
+    rubric: list[RubricIn] = Field(default_factory=list, max_length=8)
+    focus_areas: list[str] = Field(default_factory=list, max_length=20)
+    context_label: str = Field(default="", max_length=200)
+    turn_model: str = Field(default="", pattern=MODEL)
+    report_model: str = Field(default="", pattern=MODEL)
+    color: int = Field(default=0, ge=0, le=7)
+
+
+class SpacePatch(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    description: str | None = Field(default=None, max_length=400)
+    persona: str | None = Field(default=None, max_length=2000)
+    modes: list[ModeKey] | None = Field(default=None, min_length=1, max_length=6)
+    default_mode: ModeKey | None = None
+    rubric: list[RubricIn] | None = Field(default=None, max_length=8)
+    focus_areas: list[str] | None = Field(default=None, max_length=20)
+    context_label: str | None = Field(default=None, max_length=200)
+    memory: str | None = Field(default=None, max_length=prompts.MAX_MEMORY_CHARS)
+    turn_model: str | None = Field(default=None, pattern=MODEL)
+    report_model: str | None = Field(default=None, pattern=MODEL)
+    color: int | None = Field(default=None, ge=0, le=7)
+    archived: bool | None = None
+
+
+class DraftIn(Strict):
+    description: str = Field(min_length=3, max_length=500)
+
+
+class ResourceIn(Strict):
+    title: str = Field(default="", max_length=200)
+    text: str = Field(min_length=1, max_length=200_000)
+    use_by_default: bool = True
+
+
+class ResourcePatch(Strict):
+    title: str | None = Field(default=None, max_length=200)
+    text: str | None = Field(default=None, min_length=1, max_length=200_000)
+    use_by_default: bool | None = None
+
+
+class FileIn(Strict):
+    filename: str = Field(min_length=1, max_length=200)
+    data_base64: str = Field(min_length=1, max_length=21_000_000)
+    title: str = Field(default="", max_length=200)
+    use_by_default: bool = True
+
+
+class SessionIn(Strict):
+    space_id: int
+    mode: ModeKey
+    focus: list[str] = Field(default_factory=list, max_length=20)
+    resource_ids: list[int] = Field(default_factory=list, max_length=50)
+    context: str = Field(default="", max_length=2000)
+    length: int = Field(default=6, ge=1, le=60)
+    difficulty: Literal["gentle", "realistic", "tough"] = "realistic"
+    feedback: Literal["as_you_go", "end"] = "as_you_go"
+
+
+class TurnIn(Strict):
+    kind: Literal["speech", "start", "hint", "skip", "wrap", "retry"] = "speech"
+    text: str = Field(default="", max_length=20_000)
+    spoken: bool = False
+    audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+
+
+class EndIn(Strict):
+    report: bool = True
+
+
+class TurnPatch(Strict):
+    text: str = Field(max_length=20_000)
+
+
+class SessionPatch(Strict):
+    title: str = Field(min_length=1, max_length=120)
+
+
+def _decode(b64: str) -> bytes:
+    try:
+        return base64.b64decode(b64.split(",", 1)[-1], validate=False)
+    except (binascii.Error, ValueError) as e:
+        raise HTTPException(422, "The file couldn't be decoded.") from e
+
+
+def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
+               static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None):
+    """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
+    manager (tests pass one with a fake conversation factory)."""
+    complete_fn = complete or claude.complete
+    job_runner = jobs or Jobs()
+    calls = live or Live(store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        calls.close_all()
+        store.close()
+
+    app = FastAPI(title="Questioner API", version=version("questioner"), lifespan=lifespan,
+                  docs_url="/docs" if docs else None, redoc_url=None, openapi_url="/openapi.json" if docs else None)
+
+    def space_or_404(space_id: int) -> dict[str, Any]:
+        s = store.space(space_id)
+        if not s:
+            raise HTTPException(404, "No such space.")
+        return s
+
+    def resource_or_404(res_id: int) -> dict[str, Any]:
+        r = store.resource(res_id)
+        if not r:
+            raise HTTPException(404, "No such resource.")
+        return r
+
+    def session_or_404(session_id: int) -> dict[str, Any]:
+        s = store.session(session_id)
+        if not s:
+            raise HTTPException(404, "No such session.")
+        return s
+
+    def submit(kind: str, label: str, work, *, lane: str = "write", session_id: int | None = None) -> dict[str, Any]:
+        try:
+            return {"job": job_runner.submit(kind, label, work, lane=lane, session_id=session_id)}
+        except QueueFull as e:
+            raise HTTPException(429, str(e)) from e
+
+    def session_detail(s: dict[str, Any]) -> dict[str, Any]:
+        return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
+                "busy": calls.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
+                "space": store.space(s["space_id"]) if s.get("space_id") else None}
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "app": APP_ID, "version": version("questioner")}
+
+    # -- status & settings ---------------------------------------------------------------------
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:
+        """Cheap: the UI polls it to notice changes made by background jobs."""
+        s = store.settings()
+        counts = store.one("SELECT (SELECT COUNT(*) FROM spaces WHERE archived = 0) AS spaces,"
+                           " (SELECT COUNT(*) FROM sessions) AS sessions,"
+                           " (SELECT COUNT(*) FROM sessions WHERE status = 'live') AS live") or {}
+        return {"app": APP_ID, "version": version("questioner"), "revision": store.revision(), "counts": counts,
+                "jobs": job_runner.active(), "settings": s,
+                "turn_model": claude.choose_turn_model(s.get("turn_model")),
+                "report_model": claude.choose_model(s.get("report_model")), "hub_model": claude.hub_model()}
+
+    @app.get("/api/system")
+    def system() -> dict[str, Any]:
+        return {"claude_cli": claude.find_cli(), "models": [{"id": m, "label": label} for m, label in claude.MODELS],
+                "data_dir": str(paths.data_dir()), "default_turn_model": claude.DEFAULT_TURN_MODEL,
+                "default_report_model": claude.DEFAULT_MODEL}
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return {"settings": store.settings()}
+
+    @app.put("/api/settings")
+    def put_settings(body: SettingsIn) -> dict[str, Any]:
+        return {"settings": store.save_settings(body.model_dump(exclude_none=True))}
+
+    @app.get("/api/catalogue")
+    def catalogue() -> dict[str, Any]:
+        """The modes and options the setup screen offers."""
+        return {"modes": [{"key": m.key, "name": m.name, "blurb": m.blurb, "report": m.report, "counts": m.counts}
+                          for m in MODES.values()],
+                "difficulty": list(DIFFICULTY), "feedback": list(QUIZ_FEEDBACK)}
+
+    # -- spaces --------------------------------------------------------------------------------
+    @app.get("/api/spaces")
+    def list_spaces() -> dict[str, Any]:
+        return {"spaces": store.spaces()}
+
+    @app.post("/api/spaces")
+    def add_space(body: SpaceIn) -> dict[str, Any]:
+        v = body.model_dump()
+        v["rubric"] = [r for r in v["rubric"] if r["name"].strip()]
+        v["focus_areas"] = [f.strip()[:80] for f in v["focus_areas"] if f.strip()]
+        v["default_mode"] = v["default_mode"] if v["default_mode"] in v["modes"] else v["modes"][0]
+        return {"space": store.add_space(v)}
+
+    @app.post("/api/spaces/draft")
+    def draft_space(body: DraftIn) -> dict[str, Any]:
+        """Claude drafts a new space from a one-line description (returned in the job's result, not saved)."""
+        settings = store.settings()
+
+        def work(job: Job) -> dict[str, Any]:
+            job.note("Claude is drafting the space…")
+            r = complete_fn(prompts.draft_space_system(settings.get("spelling", "british")),
+                            f"<description>\n{body.description}\n</description>", prompts.SpaceDraft,
+                            model=claude.choose_turn_model(settings.get("turn_model")), feature="draft-space")
+            if r.value is None:
+                raise JobError(r.error or "Drafting failed.")
+            return {"draft": r.value.model_dump()}
+
+        return submit("draft", "Drafting a space", work, lane="research")
+
+    @app.get("/api/spaces/{space_id}")
+    def get_space(space_id: int) -> dict[str, Any]:
+        s = space_or_404(space_id)
+        return {"space": s, "resources": store.resources(space_id), "sessions": store.sessions(space_id, limit=50)}
+
+    @app.put("/api/spaces/{space_id}")
+    def put_space(space_id: int, body: SpacePatch) -> dict[str, Any]:
+        s = space_or_404(space_id)
+        v = body.model_dump(exclude_none=True)
+        if "rubric" in v:
+            v["rubric"] = [r for r in v["rubric"] if r["name"].strip()]
+        if "focus_areas" in v:
+            v["focus_areas"] = [f.strip()[:80] for f in v["focus_areas"] if f.strip()]
+        modes = v.get("modes", s["modes"])
+        if v.get("default_mode", s["default_mode"]) not in modes:
+            v["default_mode"] = modes[0]
+        return {"space": store.update_space(space_id, v)}
+
+    @app.post("/api/spaces/{space_id}/reset")
+    def reset_space(space_id: int) -> dict[str, Any]:
+        s = space_or_404(space_id)
+        if s["key"] not in BUILTIN_BY_KEY:
+            raise HTTPException(422, "Only built-in spaces can be reset.")
+        return {"space": store.reset_space(space_id)}
+
+    @app.delete("/api/spaces/{space_id}")
+    def delete_space(space_id: int) -> dict[str, Any]:
+        s = space_or_404(space_id)
+        if s["builtin"]:
+            raise HTTPException(422, "Built-in spaces can be hidden, not deleted.")
+        store.delete_space(space_id)
+        return {"ok": True}
+
+    # -- resources -----------------------------------------------------------------------------
+    @app.post("/api/spaces/{space_id}/resources")
+    def add_resource(space_id: int, body: ResourceIn) -> dict[str, Any]:
+        space_or_404(space_id)
+        title = body.title.strip() or body.text.strip().splitlines()[0][:60]
+        return {"resource": store.add_resource(space_id, title, body.text.strip(), use_by_default=body.use_by_default)}
+
+    @app.post("/api/spaces/{space_id}/resources/upload")
+    def upload_resource(space_id: int, body: FileIn) -> dict[str, Any]:
+        space_or_404(space_id)
+        try:
+            text = extract.text_from_file(body.filename, _decode(body.data_base64))
+        except extract.ExtractError as e:
+            raise HTTPException(422, str(e)) from e
+        title = body.title.strip() or Path(body.filename).stem
+        return {"resource": store.add_resource(space_id, title, text, filename=body.filename,
+                                               use_by_default=body.use_by_default)}
+
+    @app.put("/api/resources/{res_id}")
+    def put_resource(res_id: int, body: ResourcePatch) -> dict[str, Any]:
+        resource_or_404(res_id)
+        return {"resource": store.update_resource(res_id, body.model_dump(exclude_none=True))}
+
+    @app.delete("/api/resources/{res_id}")
+    def delete_resource(res_id: int) -> dict[str, Any]:
+        resource_or_404(res_id)
+        store.delete_resource(res_id)
+        return {"ok": True}
+
+    # -- sessions ------------------------------------------------------------------------------
+    @app.get("/api/sessions")
+    def list_sessions(space_id: int | None = None) -> dict[str, Any]:
+        return {"sessions": store.sessions(space_id)}
+
+    @app.post("/api/sessions")
+    def start_session(body: SessionIn) -> dict[str, Any]:
+        space = space_or_404(body.space_id)
+        if body.mode not in space["modes"]:
+            raise HTTPException(422, "This space doesn't offer that mode.")
+        own = {r["id"]: r for r in store.resources(space["id"])}
+        chosen = [own[i] for i in body.resource_ids if i in own]
+        setup = body.model_dump(exclude={"space_id", "mode"})
+        setup["resource_ids"] = [r["id"] for r in chosen]
+        setup["focus"] = [f.strip()[:80] for f in setup["focus"] if f.strip()]
+        settings = store.settings()
+        system = prompts.conversation_system(space, body.mode, setup, chosen, spelling=settings.get("spelling", "british"),
+                                             name=settings.get("name", ""))
+        turn_model = claude.choose_turn_model(space.get("turn_model"), settings.get("turn_model"))
+        title = f"{space['name']} · {MODES[body.mode].name}"
+        s = store.add_session(space=space, mode=body.mode, setup=setup, system=system, turn_model=turn_model, title=title)
+        calls.warm(s)
+        return session_detail(s)
+
+    @app.get("/api/sessions/{session_id}")
+    def get_session(session_id: int) -> dict[str, Any]:
+        return session_detail(session_or_404(session_id))
+
+    @app.put("/api/sessions/{session_id}")
+    def put_session(session_id: int, body: SessionPatch) -> dict[str, Any]:
+        session_or_404(session_id)
+        return {"session": store.update_session(session_id, {"title": body.title.strip()})}
+
+    @app.post("/api/sessions/{session_id}/turn")
+    def turn(session_id: int, body: TurnIn) -> StreamingResponse:
+        """One turn, streamed as NDJSON events (see live.py)."""
+        s = session_or_404(session_id)
+        if s["status"] != "live":
+            raise HTTPException(409, "This session has ended.")
+        if body.kind == "speech" and not body.text.strip():
+            raise HTTPException(422, "Say or type something first.")
+        try:
+            events = calls.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms)
+        except Busy as e:
+            raise HTTPException(409, str(e)) from e
+
+        def lines() -> Iterator[bytes]:
+            for ev in events:
+                yield (json.dumps(ev) + "\n").encode()
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+    @app.put("/api/turns/{turn_id}")
+    def put_turn(turn_id: int, body: TurnPatch) -> dict[str, Any]:
+        """Correct the transcript of one of your turns (speech recognition gets words wrong)."""
+        t = store.turn(turn_id)
+        if not t:
+            raise HTTPException(404, "No such turn.")
+        if t["speaker"] != "you":
+            raise HTTPException(422, "Only your own turns can be corrected.")
+        return {"turn": store.update_turn(turn_id, {"text": body.text.strip(), "edited": 1})}
+
+    def report_job(session_id: int) -> dict[str, Any]:
+        return submit("report", "Writing your report", lambda job: report.build(store, complete_fn, session_id, job),
+                      session_id=session_id)
+
+    @app.post("/api/sessions/{session_id}/end")
+    def end_session(session_id: int, body: EndIn) -> dict[str, Any]:
+        s = session_or_404(session_id)
+        if calls.busy(session_id):
+            raise HTTPException(409, "Claude is still answering; end the session when it has finished.")
+        calls.close(session_id)
+        if s["status"] == "live":
+            s = store.update_session(session_id, {"status": "ended", "ended_at": now()}) or s
+        out = session_detail(s)
+        if body.report and s["status"] == "ended":
+            out.update(report_job(session_id))
+        return out
+
+    @app.post("/api/sessions/{session_id}/report")
+    def rerun_report(session_id: int) -> dict[str, Any]:
+        s = session_or_404(session_id)
+        if s["status"] == "live":
+            raise HTTPException(409, "End the session first.")
+        return report_job(session_id)
+
+    @app.post("/api/sessions/{session_id}/reopen")
+    def reopen_session(session_id: int) -> dict[str, Any]:
+        """Carry on talking in an ended session (Claude gets the transcript so far)."""
+        s = session_or_404(session_id)
+        if s["status"] != "live":
+            s = store.update_session(session_id, {"status": "live", "ended_at": None}) or s
+        return session_detail(s)
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: int) -> dict[str, Any]:
+        session_or_404(session_id)
+        calls.close(session_id)
+        store.delete_session(session_id)
+        return {"ok": True}
+
+    # -- jobs ----------------------------------------------------------------------------------
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        j = job_runner.get(job_id)
+        if not j:
+            raise HTTPException(404, "No such job (Questioner may have restarted).")
+        return {"job": j}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        return {"ok": job_runner.cancel(job_id)}
+
+    # The page shell and assets hold no data and must load before the UI can send the token.
+    if static_dir and (static_dir / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=static_dir, html=True), name="ui")
+    guarded = HubGuard(app, token, open_paths={"/", "/index.html", "/favicon.svg"}, open_prefixes=("/assets/",))
+    origins = list(origins or [])
+    secured = SecurityHeaders(guarded, origins=origins)
+    if not origins:
+        return secured  # same origin only (the desktop window loads the UI from this server)
+    # The hub (or Vite dev server) is another loopback origin. CORS sits outside the guard so
+    # preflights, which never carry the token, are answered.
+    return CORSMiddleware(secured, allow_origins=origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+                          allow_headers=["X-Hub-Token", "Content-Type"])

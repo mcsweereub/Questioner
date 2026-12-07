@@ -1,0 +1,20 @@
+{
+  "$comment": "Hub app manifest (contract v1). The hub reads this to start the backend and show the UI. {token} is a fresh random session token (at least 16 characters); {origin} is the hub's own loopback origin, the only one allowed to call or frame the app.",
+  "manifestVersion": 1,
+  "id": "questioner",
+  "name": "Questioner",
+  "description": "Spoken practice conversations with your Claude Code: mock interviews and talks about any field you set up, a report at the end, and your best answers sent to Covr.",
+  "icon": "mic",
+  "backend": {
+    "kind": "python-uv",
+    "project": ".",
+    "command": ["uv", "run", "questioner-api", "--port", "{port}"],
+    "env": { "HUB_TOKEN": "{token}", "HUB_ORIGIN": "{origin}" },
+    "health": "/health",
+    "startupTimeoutSeconds": 60
+  },
+  "ui": {
+    "module": { "package": "@hub/questioner-ui", "path": "ui/dist-module/questioner-ui.js", "css": "ui/dist-module/questioner-ui.css", "export": "QuestionerModule" },
+    "iframe": { "path": "/#token={token}" }
+  }
+}

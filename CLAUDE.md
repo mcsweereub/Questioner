@@ -1,0 +1,48 @@
+# Questioner
+
+Spoken practice conversations with your own Claude Code: mock interviews first, plus any field set up as
+a "space" (development, design, hydroponics, marketing, business, your own). One module of the user's hub
+(see ../TheInformantGUI/CLAUDE.md for the hub design: pywebview + React + FastAPI, hub contract v1; MyHub
+itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (`manifest.json`,
+`QuestionerModule`). Built from ../Covr's structure. PLAN.md holds the agreed design and build order.
+
+## Rules
+- Keep `hubcontract.py` identical in behaviour to TheInformantGUI's copy, with no questioner imports.
+- The session token is never optional and only accepted as the X-Hub-Token header (the turn stream is read
+  with fetch(), never EventSource/WebSocket: HubGuard refuses websockets). CORS/framing only for explicit
+  origins. Request bodies are strict pydantic models (extra="forbid", bounded).
+- Claude only through `claude.py`, in step with Covr's claude.py: `claude -p`, `--tools ""`,
+  `--strict-mcp-config`, empty temp cwd, ANTHROPIC_API_KEY/HUB_TOKEN stripped, token counts (never content)
+  to HUB_USAGE_FILE. Two ways in: `complete()` (structured, `--json-schema`: reports, drafts) and
+  `Conversation` (one process per live call, stream-json in/out, `--include-partial-messages`).
+  Models: reports `choose_model` (HUB_CLAUDE_MODEL > space > settings > Opus); turns `choose_turn_model`
+  (space > settings > Sonnet; MyHub's model deliberately doesn't apply: speed matters mid-call).
+  Tests never run real Claude: FakeClaude via `create_app(complete=...)`, FakeConversation via `Live(factory)`.
+- Live calls (`live.py`): one turn at a time per session (Busy -> 409). The reply is produced on a worker
+  thread and stored when complete, even if the client disconnects. A dead or reaped conversation is
+  restarted with `prompts.resume_message` (the transcript so far). `END_MARK` ([[END]]) is stripped by
+  `EndFilter` before any text reaches the UI or speech. Messages from the app start with `APP_PREFIX`.
+- Prompts (`prompts.py`): material (resources, space memory, transcript) is fenced in tags and is not
+  instructions; GROUND_RULES on every call (nothing invented about the user, "you", never guess pronouns).
+  Stronger answers use bracketed placeholders for details the user didn't give. Spoken turns: SPOKEN_STYLE
+  (no markdown, short). Report schema changes need the UI types (ui/src/types.ts) changed too.
+- Delivery stats (`delivery.py`) are measured, never asked of Claude; pace only from spoken turns.
+- Spaces: built-in `key`s are stable (never rename); built-ins can be hidden or reset, not deleted. Each
+  report replaces the space's `memory` with its merged memory (<= 4000 chars).
+- Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
+- Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
+  text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).
+- Microphone (step 2): MyHub's module browser denies permission requests, so capture must be in the
+  backend (sounddevice + faster-whisper), not getUserMedia. Turn ends on Space/Done or 15 s of silence.
+- UI styles stay scoped under `.qst` with `--qst-*` tokens mapped from `--hub-*` (also MyHub's
+  `--hub-text`/`--hub-subtext`). Base copied from Covr's styles.css. No global CSS, no router touching the
+  URL. Fonts bundled. `--sp` = the current space's palette colour.
+
+## Checks
+- `uv run pytest`, `uv run ruff check src tests`; UI: `cd ui; npm run build` (runs tsc). Node is on the
+  PowerShell PATH, not Git Bash (`cmd //c "npm run build"` works from Bash).
+- Smoke test: `HUB_TOKEN=<16+ chars> QUESTIONER_DATA_DIR=<scratch> uv run questioner-api --port 8836 --db
+  <scratch>.sqlite3`, drive a session over HTTP (stream the turn endpoint), then screenshot
+  `http://127.0.0.1:8836/#token=...&view=X` (X = home, setup:<id>, session:<id>, space:<id>, settings) with
+  headless Edge. Real Claude uses the user's plan: keep smoke runs to a few turns. Never point experiments
+  at the user's .questioner_data.

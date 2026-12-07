@@ -1,0 +1,224 @@
+export type ModeKey = "interview" | "discussion" | "teach" | "quiz" | "pitch" | "think_aloud";
+
+export interface Settings {
+  turn_model: string;
+  report_model: string;
+  spelling: "british" | "american";
+  speak_replies: boolean;
+  voice: string;
+  speech_rate: number;
+  name: string;
+}
+
+export interface Job {
+  id: string;
+  kind: string;
+  label: string;
+  lane: string;
+  session_id: number | null;
+  state: "queued" | "running" | "done" | "failed" | "cancelled";
+  messages: string[];
+  error: string | null;
+  result: Record<string, unknown> | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface Status {
+  app: string;
+  version: string;
+  revision: number;
+  counts: { spaces: number; sessions: number; live: number };
+  jobs: Job[];
+  settings: Settings;
+  turn_model: string;
+  report_model: string;
+  hub_model: string | null;
+}
+
+export interface SystemInfo {
+  claude_cli: string | null;
+  models: { id: string; label: string }[];
+  data_dir: string;
+  default_turn_model: string;
+  default_report_model: string;
+}
+
+export interface ModeInfo {
+  key: ModeKey;
+  name: string;
+  blurb: string;
+  report: "answers" | "discussion";
+  counts: "questions" | "minutes";
+}
+
+export interface Catalogue {
+  modes: ModeInfo[];
+  difficulty: string[];
+  feedback: string[];
+}
+
+export interface RubricItem {
+  name: string;
+  description: string;
+}
+
+export interface Space {
+  id: number;
+  key: string | null;
+  builtin: boolean;
+  name: string;
+  description: string;
+  persona: string;
+  modes: ModeKey[];
+  default_mode: ModeKey;
+  rubric: RubricItem[];
+  focus_areas: string[];
+  context_label: string;
+  memory: string;
+  turn_model: string;
+  report_model: string;
+  color: number;
+  archived: boolean;
+  session_count?: number;
+  last_session_at?: string | null;
+  resource_count?: number;
+}
+
+export interface Resource {
+  id: number;
+  space_id: number;
+  title: string;
+  filename: string;
+  text: string;
+  use_by_default: boolean;
+  chars: number;
+  created_at: string;
+}
+
+export interface Setup {
+  focus: string[];
+  resource_ids: number[];
+  context: string;
+  length: number;
+  difficulty: "gentle" | "realistic" | "tough";
+  feedback: "as_you_go" | "end";
+}
+
+export interface SessionRow {
+  id: number;
+  space_id: number | null;
+  space_name: string;
+  title: string;
+  mode: ModeKey;
+  status: "live" | "ended" | "reported";
+  started_at: string;
+  ended_at: string | null;
+  report_error: string;
+  setup: Setup;
+  score: number | null;
+  answers: number;
+  color: number | null;
+}
+
+export interface RubricScore {
+  criterion: string;
+  score: number;
+  evidence: string;
+  comment: string;
+}
+
+export interface ReportItem {
+  prompt: string;
+  turns: number[];
+  you_said: string;
+  worked: string;
+  improve: string;
+  stronger_answer: string;
+  reusable: boolean;
+  general_question: string;
+}
+
+export interface Delivery {
+  answers: number;
+  total_words?: number;
+  avg_words?: number;
+  max_words?: number;
+  long_answers?: number;
+  fillers?: number;
+  fillers_per_100?: number;
+  spoken_answers?: number;
+  wpm?: number | null;
+  per_answer?: { turn: number; words: number; seconds: number | null }[];
+}
+
+export interface Report {
+  title: string;
+  summary: string;
+  overall_score: number;
+  rubric: RubricScore[];
+  strengths: string[];
+  improvements: string[];
+  items: ReportItem[];
+  topics: { title: string; summary: string; key_points: string[]; first_turn: number; last_turn: number; tags: string[] }[];
+  next_steps: string[];
+  delivery: Delivery;
+  generated_at: string;
+}
+
+export interface Session extends Omit<SessionRow, "score" | "answers" | "color"> {
+  system: string;
+  turn_model: string;
+  report: Report | null;
+  report_model: string;
+}
+
+export interface Turn {
+  id: number;
+  session_id: number;
+  idx: number;
+  speaker: "claude" | "you";
+  kind: "speech" | "start" | "hint" | "skip" | "wrap" | "retry";
+  text: string;
+  spoken: number;
+  audio_ms: number | null;
+  edited: number;
+  error: string;
+  created_at: string;
+}
+
+export interface Segment {
+  id: number;
+  idx: number;
+  title: string;
+  summary: string;
+  key_points: string[];
+  tags: string[];
+  first_turn: number | null;
+  last_turn: number | null;
+}
+
+export interface SessionDetail {
+  session: Session;
+  turns: Turn[];
+  segments: Segment[];
+  busy: boolean;
+  jobs: Job[];
+  space: Space | null;
+  job?: Job;
+}
+
+export type TurnEvent =
+  | { type: "user"; turn: Turn }
+  | { type: "delta"; text: string }
+  | { type: "done"; turn: Turn; ended: boolean }
+  | { type: "error"; message: string; turn?: Turn };
+
+export interface SpaceDraft {
+  name: string;
+  description: string;
+  persona: string;
+  modes: ModeKey[];
+  rubric: RubricItem[];
+  focus_areas: string[];
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@hub/questioner-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Questioner UI: a standalone app (dist/) and a hub module (dist-module/).",
+  "main": "dist-module/questioner-ui.js",
+  "types": "src/module.tsx",
+  "exports": {
+    ".": "./dist-module/questioner-ui.js",
+    "./style.css": "./dist-module/questioner-ui.css"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && vite build --mode module",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/source-serif-4": "^5.2.0"
+  }
+}

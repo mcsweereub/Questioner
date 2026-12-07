@@ -1,0 +1,390 @@
+"""SQLite storage: spaces, their resources, practice sessions with their turns, reports and topics.
+
+- spaces: a field (Interview prep, Hydroponics...): persona, modes, rubric, focus areas, and a running
+  memory of past sessions. Built-in spaces have a stable `key` (spaces.BUILTIN) and can be hidden
+  (archived) or reset, not deleted.
+- resources: text Claude can draw on in a space (a job ad, a CV, a nutrient chart), pasted or
+  extracted from an upload. Each session picks which ones it uses.
+- sessions: one practice call. `setup` (JSON) holds the choices made before it started; `system`
+  is the exact system prompt used, kept so a restarted call continues the same way.
+- turns: what was said, in order: speaker claude | you, kind speech | start | hint | skip | ... .
+  Timings and audio length are filled in for spoken turns (delivery stats use them).
+- segments: the session split into topics by the report (title, summary, key points, turn range):
+  what "Save to Notes" will use.
+
+One connection shared across threads behind a lock. Every write bumps a revision counter; the UI
+polls it to notice changes made by background jobs.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import spaces as catalogue
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS spaces (
+  id INTEGER PRIMARY KEY,
+  key TEXT UNIQUE,                           -- built-in template key (spaces.BUILTIN); NULL = your own
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  persona TEXT NOT NULL DEFAULT '',          -- who Claude is in this space
+  modes TEXT NOT NULL DEFAULT '[]',          -- JSON: mode keys offered (spaces.MODES)
+  default_mode TEXT NOT NULL DEFAULT 'discussion',
+  rubric TEXT NOT NULL DEFAULT '[]',         -- JSON: [{name, description}]
+  focus_areas TEXT NOT NULL DEFAULT '[]',    -- JSON: [str]
+  context_label TEXT NOT NULL DEFAULT '',    -- the setup's free-text prompt ("Role and company")
+  memory TEXT NOT NULL DEFAULT '',           -- running summary of past sessions (updated by reports)
+  turn_model TEXT NOT NULL DEFAULT '',       -- "" = the settings' turn model
+  report_model TEXT NOT NULL DEFAULT '',     -- "" = the settings' report model
+  color INTEGER NOT NULL DEFAULT 0,          -- palette slot 0..7
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resources (
+  id INTEGER PRIMARY KEY,
+  space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  filename TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  use_by_default INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS resources_space ON resources(space_id);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY,
+  space_id INTEGER REFERENCES spaces(id) ON DELETE SET NULL,
+  space_name TEXT NOT NULL DEFAULT '',       -- kept if the space is deleted
+  title TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL,
+  setup TEXT NOT NULL DEFAULT '{}',          -- JSON: focus, resource_ids, context, length, difficulty, feedback
+  system TEXT NOT NULL DEFAULT '',           -- the system prompt the call runs with
+  status TEXT NOT NULL DEFAULT 'live',       -- live | ended | reported
+  turn_model TEXT NOT NULL DEFAULT '',
+  report TEXT NOT NULL DEFAULT '',           -- JSON: prompts.Report + computed delivery stats
+  report_model TEXT NOT NULL DEFAULT '',
+  report_error TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_space ON sessions(space_id);
+CREATE TABLE IF NOT EXISTS turns (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL,                      -- order within the session, from 1
+  speaker TEXT NOT NULL,                     -- claude | you
+  kind TEXT NOT NULL DEFAULT 'speech',       -- speech | start | hint | skip | resume
+  text TEXT NOT NULL DEFAULT '',
+  spoken INTEGER NOT NULL DEFAULT 0,         -- 1 = you said it (voice), 0 = typed
+  audio_ms INTEGER,                          -- length of your speech, for pace
+  edited INTEGER NOT NULL DEFAULT 0,         -- you corrected the transcript
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(session_id, idx)
+);
+CREATE TABLE IF NOT EXISTS segments (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  key_points TEXT NOT NULL DEFAULT '[]',     -- JSON: [str]
+  tags TEXT NOT NULL DEFAULT '[]',           -- JSON: [str]
+  first_turn INTEGER,
+  last_turn INTEGER
+);
+CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO meta(key, value) VALUES ('revision', 0);
+"""
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "turn_model": "",            # "" = claude.DEFAULT_TURN_MODEL (Sonnet: speed matters mid-call)
+    "report_model": "",          # "" = claude.DEFAULT_MODEL (MyHub's HUB_CLAUDE_MODEL wins)
+    "spelling": "british",       # british | american
+    "speak_replies": True,       # read Claude's turns aloud (browser speech synthesis)
+    "voice": "",                 # speech synthesis voice name; "" = the system default
+    "speech_rate": 1.0,          # 0.7 .. 1.4
+    "name": "",                  # what Claude calls you ("" = it doesn't use a name)
+}
+
+SPACE_JSON = ("modes", "rubric", "focus_areas")
+SPACE_FIELDS = ("name", "description", "persona", "modes", "default_mode", "rubric", "focus_areas",
+                "context_label", "memory", "turn_model", "report_model", "color", "archived")
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(str(self.path), check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(SCHEMA)
+        self.db.commit()
+        self.seed_builtins()
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    # -- low level -----------------------------------------------------------------------------
+    def all(self, sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, tuple(params)).fetchall()]
+
+    def one(self, sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
+        with self.lock:
+            r = self.db.execute(sql, tuple(params)).fetchone()
+            return dict(r) if r else None
+
+    def write(self, sql: str, params: Iterable[Any] = ()) -> int:
+        """Run one write and bump the revision; returns lastrowid."""
+        with self.lock:
+            cur = self.db.execute(sql, tuple(params))
+            self.db.execute("UPDATE meta SET value = value + 1 WHERE key = 'revision'")
+            self.db.commit()
+            return cur.lastrowid or 0
+
+    def revision(self) -> int:
+        r = self.one("SELECT value FROM meta WHERE key = 'revision'")
+        return int(r["value"]) if r else 0
+
+    def _update(self, table: str, row_id: int, values: dict[str, Any]) -> None:
+        if not values:
+            return
+        cols = ", ".join(f"{k} = ?" for k in values)
+        self.write(f"UPDATE {table} SET {cols}, updated_at = ? WHERE id = ?", [*values.values(), now(), row_id])
+
+    # -- settings ------------------------------------------------------------------------------
+    def settings(self) -> dict[str, Any]:
+        out = dict(DEFAULT_SETTINGS)
+        for r in self.all("SELECT key, value FROM settings"):
+            if r["key"] in out:
+                out[r["key"]] = json.loads(r["value"])
+        return out
+
+    def save_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        for k, v in patch.items():
+            if k in DEFAULT_SETTINGS:
+                self.write("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                           (k, json.dumps(v)))
+        return self.settings()
+
+    # -- spaces --------------------------------------------------------------------------------
+    def seed_builtins(self) -> None:
+        """Add any built-in space not yet in the database (a new template appears after an update)."""
+        have = {r["key"] for r in self.all("SELECT key FROM spaces WHERE key IS NOT NULL")}
+        for b in catalogue.BUILTIN:
+            if b.key not in have:
+                self.add_space(catalogue.template(b))
+
+    def spaces(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
+        sql = ("SELECT s.*, (SELECT COUNT(*) FROM sessions x WHERE x.space_id = s.id) AS session_count,"
+               " (SELECT MAX(started_at) FROM sessions x WHERE x.space_id = s.id) AS last_session_at,"
+               " (SELECT COUNT(*) FROM resources r WHERE r.space_id = s.id) AS resource_count FROM spaces s")
+        if not include_archived:
+            sql += " WHERE s.archived = 0"
+        sql += " ORDER BY s.archived, s.id"
+        return [decode_space(r) for r in self.all(sql)]
+
+    def space(self, space_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM spaces WHERE id = ?", (space_id,))
+        return decode_space(r) if r else None
+
+    def add_space(self, values: dict[str, Any]) -> dict[str, Any]:
+        v = {k: values[k] for k in (*SPACE_FIELDS, "key") if k in values}
+        for k in SPACE_JSON:
+            if k in v:
+                v[k] = json.dumps(v[k])
+        t = now()
+        cols = [*v.keys(), "created_at", "updated_at"]
+        sid = self.write(f"INSERT INTO spaces({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                         [*v.values(), t, t])
+        return self.space(sid)  # type: ignore[return-value]
+
+    def update_space(self, space_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        v = {k: values[k] for k in SPACE_FIELDS if k in values}
+        for k in SPACE_JSON:
+            if k in v:
+                v[k] = json.dumps(v[k])
+        if "archived" in v:
+            v["archived"] = int(bool(v["archived"]))
+        self._update("spaces", space_id, v)
+        return self.space(space_id)
+
+    def reset_space(self, space_id: int) -> dict[str, Any] | None:
+        """A built-in space back to its template (memory, models and resources are kept)."""
+        s = self.space(space_id)
+        b = catalogue.BUILTIN_BY_KEY.get(s["key"] or "") if s else None
+        if not b:
+            return None
+        t = catalogue.template(b)
+        t.pop("key")
+        return self.update_space(space_id, t)
+
+    def delete_space(self, space_id: int) -> None:
+        self.write("DELETE FROM spaces WHERE id = ?", (space_id,))
+
+    # -- resources -----------------------------------------------------------------------------
+    def resources(self, space_id: int) -> list[dict[str, Any]]:
+        return [decode_resource(r) for r in self.all(
+            "SELECT * FROM resources WHERE space_id = ? ORDER BY id", (space_id,))]
+
+    def resource(self, res_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM resources WHERE id = ?", (res_id,))
+        return decode_resource(r) if r else None
+
+    def add_resource(self, space_id: int, title: str, text: str, filename: str = "", use_by_default: bool = True) -> dict[str, Any]:
+        t = now()
+        rid = self.write("INSERT INTO resources(space_id, title, filename, text, use_by_default, created_at, updated_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (space_id, title or filename or "Untitled", filename, text,
+                                                          int(use_by_default), t, t))
+        return self.resource(rid)  # type: ignore[return-value]
+
+    def update_resource(self, res_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        v = {k: values[k] for k in ("title", "text", "use_by_default") if k in values}
+        if "use_by_default" in v:
+            v["use_by_default"] = int(bool(v["use_by_default"]))
+        self._update("resources", res_id, v)
+        return self.resource(res_id)
+
+    def delete_resource(self, res_id: int) -> None:
+        self.write("DELETE FROM resources WHERE id = ?", (res_id,))
+
+    # -- sessions ------------------------------------------------------------------------------
+    def sessions(self, space_id: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        sql = ("SELECT s.id, s.space_id, s.space_name, s.title, s.mode, s.status, s.started_at, s.ended_at,"
+               " s.report_error, s.setup, json_extract(CASE WHEN s.report <> '' THEN s.report END, '$.overall_score') AS score,"
+               " (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id AND t.speaker = 'you') AS answers,"
+               " sp.color AS color FROM sessions s LEFT JOIN spaces sp ON sp.id = s.space_id")
+        params: list[Any] = []
+        if space_id is not None:
+            sql += " WHERE s.space_id = ?"
+            params.append(space_id)
+        sql += " ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+        params.append(limit)
+        out = []
+        for r in self.all(sql, params):
+            r["setup"] = _loads(r["setup"], {})
+            out.append(r)
+        return out
+
+    def session(self, session_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM sessions WHERE id = ?", (session_id,))
+        return decode_session(r) if r else None
+
+    def add_session(self, *, space: dict[str, Any], mode: str, setup: dict[str, Any], system: str,
+                    turn_model: str, title: str) -> dict[str, Any]:
+        t = now()
+        sid = self.write("INSERT INTO sessions(space_id, space_name, title, mode, setup, system, turn_model, status,"
+                         " started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'live', ?, ?, ?)",
+                         (space["id"], space["name"], title, mode, json.dumps(setup), system, turn_model, t, t, t))
+        return self.session(sid)  # type: ignore[return-value]
+
+    def update_session(self, session_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        v = dict(values)
+        if "report" in v and not isinstance(v["report"], str):
+            v["report"] = json.dumps(v["report"])
+        self._update("sessions", session_id, v)
+        return self.session(session_id)
+
+    def delete_session(self, session_id: int) -> None:
+        self.write("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    # -- turns ---------------------------------------------------------------------------------
+    def turns(self, session_id: int) -> list[dict[str, Any]]:
+        return self.all("SELECT * FROM turns WHERE session_id = ? ORDER BY idx", (session_id,))
+
+    def turn(self, turn_id: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM turns WHERE id = ?", (turn_id,))
+
+    def add_turn(self, session_id: int, speaker: str, text: str, *, kind: str = "speech", spoken: bool = False,
+                 audio_ms: int | None = None, error: str = "") -> dict[str, Any]:
+        t = now()
+        with self.lock:
+            r = self.one("SELECT COALESCE(MAX(idx), 0) + 1 AS n FROM turns WHERE session_id = ?", (session_id,))
+            tid = self.write("INSERT INTO turns(session_id, idx, speaker, kind, text, spoken, audio_ms, error, created_at, updated_at)"
+                             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (session_id, r["n"] if r else 1, speaker, kind, text, int(spoken), audio_ms, error, t, t))
+        return self.turn(tid)  # type: ignore[return-value]
+
+    def update_turn(self, turn_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        self._update("turns", turn_id, values)
+        return self.turn(turn_id)
+
+    # -- segments (topics) ---------------------------------------------------------------------
+    def segments(self, session_id: int) -> list[dict[str, Any]]:
+        out = self.all("SELECT * FROM segments WHERE session_id = ? ORDER BY idx", (session_id,))
+        for r in out:
+            r["key_points"] = _loads(r["key_points"], [])
+            r["tags"] = _loads(r["tags"], [])
+        return out
+
+    def replace_segments(self, session_id: int, segments: list[dict[str, Any]]) -> None:
+        with self.lock:
+            self.db.execute("DELETE FROM segments WHERE session_id = ?", (session_id,))
+            for i, s in enumerate(segments, 1):
+                self.db.execute("INSERT INTO segments(session_id, idx, title, summary, key_points, tags, first_turn, last_turn)"
+                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                (session_id, i, s["title"], s.get("summary", ""), json.dumps(s.get("key_points", [])),
+                                 json.dumps(s.get("tags", [])), s.get("first_turn"), s.get("last_turn")))
+            self.db.execute("UPDATE meta SET value = value + 1 WHERE key = 'revision'")
+            self.db.commit()
+
+
+def _loads(s: str | None, default: Any) -> Any:
+    if not s:
+        return default
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        return default
+
+
+def decode_space(r: dict[str, Any]) -> dict[str, Any]:
+    r = dict(r)
+    for k in SPACE_JSON:
+        r[k] = _loads(r.get(k), [])
+    r["archived"] = bool(r.get("archived"))
+    r["builtin"] = bool(r.get("key"))
+    return r
+
+
+def decode_resource(r: dict[str, Any]) -> dict[str, Any]:
+    r = dict(r)
+    r["use_by_default"] = bool(r.get("use_by_default"))
+    r["chars"] = len(r.get("text") or "")
+    return r
+
+
+def decode_session(r: dict[str, Any]) -> dict[str, Any]:
+    r = dict(r)
+    r["setup"] = _loads(r.get("setup"), {})
+    r["report"] = _loads(r.get("report"), None)
+    return r
