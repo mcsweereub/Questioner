@@ -150,6 +150,8 @@ export function SpaceView({ shell, spaceId }: { shell: Shell; spaceId: number })
   }, [api, spaceId, shell.version]);
 
   if (!space || !form) return error ? <ErrorNote error={error} /> : null;
+  const FIELDS = ["name", "description", "persona", "modes", "default_mode", "rubric", "focus_areas", "context_label", "memory", "turn_model", "report_model", "color"] as const;
+  const dirty = FIELDS.some((k) => JSON.stringify(form[k] ?? null) !== JSON.stringify(space[k] ?? null));
 
   const guard = async <T,>(p: Promise<T>): Promise<T | undefined> => {
     setError(null);
@@ -184,6 +186,13 @@ export function SpaceView({ shell, spaceId }: { shell: Shell; spaceId: number })
     if (r) {
       setSpace(r.space);
       shell.changed();
+    }
+  };
+  const copy = async () => {
+    const r = await guard(api.copySpace(spaceId));
+    if (r) {
+      shell.changed();
+      shell.go("space", r.space.id);
     }
   };
   const remove = async () => {
@@ -231,13 +240,16 @@ export function SpaceView({ shell, spaceId }: { shell: Shell; spaceId: number })
         <button className="qst-primary" onClick={save} disabled={!form.name?.trim() || !form.modes?.length}>
           Save changes
         </button>
-        {saved && <span className="qst-muted">Saved</span>}
+        {saved ? <span className="qst-muted">Saved</span> : dirty ? <span className="qst-muted">Unsaved changes</span> : null}
         <span className="qst-push" />
         {space.builtin && (
           <button className="qst-quiet" onClick={reset}>
             Reset to original
           </button>
         )}
+        <button className="qst-quiet" onClick={copy} title="Your own copy, with these resources (memory and sessions stay here)">
+          Make a copy
+        </button>
         <button className="qst-quiet" onClick={hide}>
           {space.archived ? "Show again" : "Hide space"}
         </button>
@@ -259,7 +271,7 @@ export function SpaceView({ shell, spaceId }: { shell: Shell; spaceId: number })
                   <input type="checkbox" checked={r.use_by_default} onChange={(e) => patchRes(r.id, { use_by_default: e.target.checked })} aria-label="Use by default" />
                 </label>
                 <button className="qst-link-plain qst-grow" onClick={() => setOpenRes(openRes === r.id ? null : r.id)}>
-                  <strong>{r.title}</strong> <span className="qst-muted qst-small">{r.filename ? `${r.filename} · ` : ""}{Math.max(1, Math.round(r.chars / 1000))}k chars</span>
+                  <strong>{r.title}</strong> <span className="qst-muted qst-small">{r.filename ? `${r.filename} · ` : ""}{r.chars < 1000 ? `${r.chars} chars` : `${Math.round(r.chars / 1000)}k chars`}</span>
                 </button>
                 <button className="qst-quiet qst-small" onClick={() => deleteRes(r.id)}>
                   Delete

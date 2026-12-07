@@ -3,6 +3,7 @@ import { useApi } from "./api";
 import type { Catalogue, Space, Status } from "./types";
 import { slot } from "./ui";
 import { CallView } from "./views/CallView";
+import { CovrView } from "./views/CovrView";
 import { HistoryView } from "./views/HistoryView";
 import { HomeView } from "./views/HomeView";
 import { NewSpaceView } from "./views/NewSpaceView";
@@ -11,7 +12,7 @@ import { SettingsView } from "./views/SettingsView";
 import { SetupView } from "./views/SetupView";
 import { SpaceView } from "./views/SpaceView";
 
-export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session";
+export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr";
 
 /** Shared across views. `version` bumps whenever data changes (here, or when a background job
  *  finishes, noticed by polling the backend), so every view reloads. */
@@ -27,7 +28,7 @@ export interface Shell {
 }
 
 const POLL_MS = 3000;
-const LINKED = /^(space|setup|session):(\d+)$/;
+const LINKED = /^(space|setup|session|covr):(\d+)$/;
 const PLAIN: View[] = ["home", "history", "settings", "new-space"];
 
 export function App({ navigate, initialView }: { navigate?: (appId: string, path: string) => void; initialView?: string }) {
@@ -174,6 +175,7 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
             {view === "space" && id != null && <SpaceView key={id} shell={shell} spaceId={id} />}
             {view === "setup" && id != null && <SetupView key={id} shell={shell} spaceId={id} />}
             {view === "session" && id != null && <SessionView key={id} shell={shell} sessionId={id} />}
+            {view === "covr" && id != null && <CovrView key={id} shell={shell} sessionId={id} />}
           </>
         )}
       </main>

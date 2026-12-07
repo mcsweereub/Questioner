@@ -37,6 +37,9 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
   const { session, turns, segments, space } = d;
   const rep = session.report;
   const byIdx = new Map(turns.map((t) => [t.idx, t]));
+  const answersReport = shell.catalogue?.modes.find((m) => m.key === session.mode)?.report === "answers";
+  const keep = rep ? rep.items.filter((it) => it.reusable).length : 0;
+  const sentCount = d.covr_exports.length;
 
   const regenerate = async () => {
     setError(null);
@@ -153,7 +156,14 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
 
           {rep.items.length > 0 && (
             <section>
-              <h2 className="qst-section-h">{space && shell.catalogue?.modes.find((m) => m.key === session.mode)?.report === "discussion" ? "Key moments" : "Your answers"}</h2>
+              <div className="qst-row qst-label-row">
+                <h2 className="qst-section-h">{answersReport ? "Your answers" : "Key moments"}</h2>
+                {answersReport && (
+                  <button className="qst-small qst-push" onClick={() => shell.go("covr", sessionId)} title="Add your answers to Covr's memory, for cover letters">
+                    {sentCount ? `Sent ${sentCount} to Covr · review` : `Send to Covr${keep ? ` (${keep} worth keeping)` : ""}`}
+                  </button>
+                )}
+              </div>
               {rep.items.map((it, i) => (
                 <ItemCard key={i} n={i + 1} item={it} byIdx={byIdx} />
               ))}

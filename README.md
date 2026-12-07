@@ -27,7 +27,15 @@ interviewer, peer, tutor or panel, and you get a report at the end.
 
   It also updates the space's memory.
 
-**Status**: steps 1 (typed sessions) and 2 (voice) of [PLAN.md](PLAN.md) are done. Sending answers to Covr and saving topics to MyHub Notes are later steps.
+**Covr** (cover letters): in an interview space, **Start from a Covr application** turns that application's job
+advert, company research and CV into resources, so the mock interview is for that job. After the report,
+**Send to Covr** shows each answer three ways: what you said, Claude's tidied version (nothing added, no
+placeholders; words that aren't in what you said are highlighted), and your version to edit. You then pick
+"every application" or one application and send them. They arrive in Covr's Memory as facts from a
+practice interview, and each answer is sent only once. Questioner only uses Covr's `covr --json` command line.
+
+**Status**: steps 1 to 4 of [PLAN.md](PLAN.md) are done (typed sessions, voice, spaces, Covr). Progress
+across sessions and saving topics to MyHub Notes come next.
 
 ```
 src/questioner/
@@ -37,11 +45,13 @@ src/questioner/
   live.py        live calls: turns, streaming events, resume after a dropped process, idle clean-up
   report.py      the report job: delivery stats + Claude's feedback, topics, updated space memory
   delivery.py    measured delivery: answer lengths, filler words, pace
-  store.py       SQLite: spaces, resources, sessions, turns, segments (topics), settings
+  store.py       SQLite: spaces, resources, sessions, turns, segments (topics), Covr exports, settings
+  voice.py       microphone (backend) + local Whisper: phrases while you talk, background re-check
+  covr.py        Covr's `covr --json` CLI: applications, one application, add practice facts
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
   api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
-ui/src/          React + Vite: views/ Home, Setup, Call, Report, Space, New space, History, Settings;
+ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
 manifest.json    hub contract v1
 ```
@@ -103,7 +113,7 @@ This works the same way as Covr and the other modules (`hubcontract.py` is a ver
 - Loopback only, with `/health` open and the token required on everything else (`X-Hub-Token` header only).
 - CORS and framing are allowed only from `HUB_ORIGIN`. Security headers are sent, and `/docs` only appears
   with `--dev`.
-- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>` or
+- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>` or
   `session:<id>`.
 - The desktop app uses port 47621 (`QUESTIONER_GUI_PORT`). Data lives in `.questioner_data/`
   (`QUESTIONER_DATA_DIR`).

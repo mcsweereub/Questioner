@@ -124,7 +124,10 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
    voice is added.
 2. ✅ **Voice** (2026-12-07): microphone capture, streaming Whisper, speech synthesis, turn-taking, barge-in, delivery
    stats.
-3. **Spaces**: editor, resources (upload/extract), focus areas, space memory, "draft a space with Claude".
-4. **Covr**: the CLI in Covr, Send to Covr review screen, start from a Covr application.
+3. ✅ **Spaces** (2026-12-07): editor, resources (upload/extract), focus areas, space memory, "draft a space
+   with Claude", make a copy, unsaved-changes marker.
+4. ✅ **Covr** (2026-12-07): `covr --json` CLI in Covr (applications, application, facts add with source
+   `practice`), Send to Covr review screen (said / Claude's version with new words highlighted / yours, general
+   or one application, each answer once), start from a Covr application (advert, research, CV → resources).
 5. **History**: past sessions, progress across sessions per space and rubric.
 6. Later: Save to Notes, Piper voices, a Claude Code skill ("practise an interview for the Monzo job").

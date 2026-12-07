@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import { Speaker, isOnline, onVoices, pickVoice } from "../speech";
-import type { Settings, SystemInfo, VoiceInfo } from "../types";
+import type { CovrStatus, Settings, SystemInfo, VoiceInfo } from "../types";
 import { ErrorNote, PageHead } from "../ui";
 
 export function SettingsView({ shell }: { shell: Shell }) {
@@ -13,10 +13,12 @@ export function SettingsView({ shell }: { shell: Shell }) {
   const [voiceList, setVoiceList] = useState<SpeechSynthesisVoice[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [covr, setCovr] = useState<CovrStatus | null>(null);
 
   useEffect(() => {
     api.system().then(setSys, (e) => setError(String(e.message ?? e)));
     api.voice().then(setVinfo, () => undefined);
+    api.covr().then(setCovr, () => undefined);
     return onVoices(setVoiceList);
   }, [api]);
 
@@ -27,6 +29,7 @@ export function SettingsView({ shell }: { shell: Shell }) {
     try {
       const r = await api.saveSettings(s);
       setS(r.settings);
+      api.covr().then(setCovr, () => undefined);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2000);
       shell.changed();
@@ -183,6 +186,18 @@ export function SettingsView({ shell }: { shell: Shell }) {
         <p className="qst-muted qst-small qst-mt">
           Automatic uses a voice installed on this PC. Voices marked "online" sound more natural but send what Claude says to Microsoft's speech service; pick one only if you're happy with that.
         </p>
+      </section>
+
+      <section className="qst-card">
+        <h2>Covr</h2>
+        <p className="qst-muted qst-small">
+          Covr writes your cover letters. Questioner can start a mock interview from one of its applications, and send the answers you choose to its memory. It only talks to Covr through Covr's own command line.
+        </p>
+        <label>
+          Covr's folder (empty = next to Questioner)
+          <input value={s.covr_dir} maxLength={400} placeholder={covr?.dir} onChange={(e) => set({ covr_dir: e.target.value })} />
+        </label>
+        {covr && <p className={`qst-small qst-mt ${covr.available ? "qst-muted" : "qst-danger-text"}`}>{covr.available ? `Found Covr at ${covr.dir}.` : covr.reason}</p>}
       </section>
 
       <div className="qst-row qst-sticky-save">

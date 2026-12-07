@@ -29,6 +29,10 @@ itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (
 - Delivery stats (`delivery.py`) are measured, never asked of Claude; pace only from spoken turns.
 - Spaces: built-in `key`s are stable (never rename); built-ins can be hidden or reset, not deleted. Each
   report replaces the space's `memory` with its merged memory (<= 4000 chars).
+- Covr only through `covr.py` (its `covr <cmd> --json` CLI, cwd = Covr's folder, HUB_TOKEN stripped), never
+  its database. Facts go in with source `practice`; `covr_exports` records each sent report item so nothing
+  goes twice. Covr drafts (`prompts.CovrDraft`) use only the user's words: no placeholders, nothing added.
+  Tests fake the CLI runner (test_covr.py); smoke runs set COVR_DATA_DIR to a scratch folder, never .covr_data.
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
 - Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).

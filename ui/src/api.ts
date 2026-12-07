@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Catalogue, Job, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
+import type { Catalogue, CovrApplication, CovrExport, CovrStatus, Job, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -93,6 +93,7 @@ export function createApi(base: string, token?: string) {
     updateSpace: (id: number, s: SpaceInput) => call<{ space: Space }>("PUT", `/api/spaces/${id}`, s),
     resetSpace: (id: number) => call<{ space: Space }>("POST", `/api/spaces/${id}/reset`),
     deleteSpace: (id: number) => call<{ ok: boolean }>("DELETE", `/api/spaces/${id}`),
+    copySpace: (id: number) => call<{ space: Space }>("POST", `/api/spaces/${id}/copy`),
     draftSpace: (description: string) => call<JobRes>("POST", "/api/spaces/draft", { description }),
 
     addResource: (spaceId: number, text: string, title = "", use_by_default = true) =>
@@ -103,7 +104,7 @@ export function createApi(base: string, token?: string) {
     deleteResource: (id: number) => call<{ ok: boolean }>("DELETE", `/api/resources/${id}`),
 
     sessions: (spaceId?: number) => get<{ sessions: SessionRow[] }>("/api/sessions", { space_id: spaceId }),
-    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string }) =>
+    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string; covr_application_id?: number | null; covr_label?: string }) =>
       call<SessionDetail>("POST", "/api/sessions", body),
     session: (id: number) => get<SessionDetail>(`/api/sessions/${id}`),
     renameSession: (id: number, title: string) => call<unknown>("PUT", `/api/sessions/${id}`, { title }),
@@ -120,6 +121,14 @@ export function createApi(base: string, token?: string) {
     voiceState: () => get<{ recording: RecordingState | null }>("/api/voice/state"),
     voiceStop: (id: string) => call<VoiceResult>("POST", "/api/voice/stop", { id }),
     voiceCancel: (id: string) => call<{ ok: boolean }>("POST", "/api/voice/cancel", { id }),
+
+    covr: () => get<CovrStatus>("/api/covr"),
+    covrApplications: () => get<{ applications: CovrApplication[] }>("/api/covr/applications"),
+    covrImport: (space_id: number, application_id: number) =>
+      call<{ resources: Resource[]; context: string; application: { id: number; label: string } }>("POST", "/api/covr/import", { space_id, application_id }),
+    covrDraft: (sessionId: number) => call<JobRes>("POST", `/api/sessions/${sessionId}/covr/draft`),
+    covrSend: (sessionId: number, body: { items: { item: number; question: string; answer: string }[]; scope: "general" | "application"; application_id?: number | null }) =>
+      call<{ covr_exports: CovrExport[] }>("POST", `/api/sessions/${sessionId}/covr/send`, body),
 
     job: (id: string) => get<{ job: Job }>(`/api/jobs/${id}`),
     cancelJob: (id: string) => call<{ ok: boolean }>("POST", `/api/jobs/${id}/cancel`),

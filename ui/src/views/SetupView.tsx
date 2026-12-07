@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
-import type { ModeKey, Resource, SessionRow, Space } from "../types";
+import type { CovrApplication, ModeKey, Resource, SessionRow, Space } from "../types";
 import { AutoText, ErrorNote, FileButton, PageHead, Spinner, slot } from "../ui";
 import { SessionList } from "./HistoryView";
 
@@ -38,6 +38,15 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
   const [starting, setStarting] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [covrApps, setCovrApps] = useState<CovrApplication[] | null>(null);
+  const [covrApp, setCovrApp] = useState<{ id: number; label: string } | null>(null);
+  const [importing, setImporting] = useState(false);
+
+  useEffect(() => {
+    api.covr().then((s) => {
+      if (s.available) api.covrApplications().then((r) => setCovrApps(r.applications), () => undefined);
+    }, () => undefined);
+  }, [api]);
 
   useEffect(() => {
     api.space(spaceId).then(
@@ -88,12 +97,28 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
     }
   };
 
+  const fromCovr = async (appId: number) => {
+    setImporting(true);
+    setError(null);
+    try {
+      const r = await api.covrImport(spaceId, appId);
+      setResources((rs) => [...rs.filter((x) => !r.resources.some((n) => n.id === x.id)), ...r.resources]);
+      setChosen((c) => [...c.filter((x) => !r.resources.some((n) => n.id === x)), ...r.resources.map((n) => n.id)]);
+      setContext(r.context);
+      setCovrApp(r.application);
+    } catch (e) {
+      setError(String((e as Error).message ?? e));
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const start = async () => {
     setStarting(true);
     setError(null);
     localStorage.setItem(`questioner.setup.${spaceId}`, JSON.stringify({ mode, focus, context, length, difficulty, feedback }));
     try {
-      const d = await api.startSession({ space_id: spaceId, mode, focus, resource_ids: chosen, context, length, difficulty, feedback });
+      const d = await api.startSession({ space_id: spaceId, mode, focus, resource_ids: chosen, context, length, difficulty, feedback, covr_application_id: covrApp?.id ?? null, covr_label: covrApp?.label ?? "" });
       shell.changed();
       shell.go("session", d.session.id);
     } catch (e) {
@@ -193,6 +218,24 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
         </div>
 
         <div>
+          {mode === "interview" && covrApps && covrApps.length > 0 && (
+            <section className="qst-card">
+              <h2>Start from a Covr application</h2>
+              <p className="qst-muted qst-small">Practise for a job you're applying to: its advert, the company research and your CV from Covr become resources here.</p>
+              <div className="qst-row">
+                <select className="qst-grow" value={covrApp?.id ?? ""} disabled={importing} onChange={(e) => e.target.value && fromCovr(Number(e.target.value))} aria-label="Covr application">
+                  <option value="">Pick an application…</option>
+                  {covrApps.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {[a.role, a.company].filter(Boolean).join(" at ") || `Application ${a.id}`}
+                    </option>
+                  ))}
+                </select>
+                {importing && <Spinner />}
+              </div>
+              {covrApp && <p className="qst-small qst-mt">Ready: {covrApp.label}. Answers you send to Covr afterwards default to this application.</p>}
+            </section>
+          )}
           <section className="qst-card">
             <h2>Resources</h2>
             <p className="qst-muted qst-small">What Claude can draw on in this session: a job advert, your CV, notes, a brief.</p>
@@ -203,7 +246,7 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
                   <label className="qst-check">
                     <input type="checkbox" checked={chosen.includes(r.id)} onChange={() => setChosen(toggle(chosen, r.id))} />
                     <span className="qst-grow">{r.title}</span>
-                    <span className="qst-muted qst-small">{Math.max(1, Math.round(r.chars / 1000))}k chars</span>
+                    <span className="qst-muted qst-small">{r.chars < 1000 ? `${r.chars} chars` : `${Math.round(r.chars / 1000)}k chars`}</span>
                   </label>
                 </li>
               ))}

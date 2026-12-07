@@ -11,6 +11,8 @@
   Timings and audio length are filled in for spoken turns (delivery stats use them).
 - segments: the session split into topics by the report (title, summary, key points, turn range):
   what "Save to Notes" will use.
+- covr_exports: answers sent to Covr's memory (which report item, Covr's fact id), so nothing is
+  sent twice. A session's `covr_draft` (JSON) holds Claude's suggested versions for the review screen.
 
 One connection shared across threads behind a lock. Every write bumps a revision counter; the UI
 polls it to notice changes made by background jobs.
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   report TEXT NOT NULL DEFAULT '',           -- JSON: prompts.Report + computed delivery stats
   report_model TEXT NOT NULL DEFAULT '',
   report_error TEXT NOT NULL DEFAULT '',
+  covr_draft TEXT NOT NULL DEFAULT '',       -- JSON: prompts.CovrDraft, for the Send to Covr screen
   started_at TEXT NOT NULL,
   ended_at TEXT,
   created_at TEXT NOT NULL,
@@ -106,6 +109,18 @@ CREATE TABLE IF NOT EXISTS segments (
   last_turn INTEGER
 );
 CREATE INDEX IF NOT EXISTS segments_session ON segments(session_id);
+CREATE TABLE IF NOT EXISTS covr_exports (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  item INTEGER NOT NULL,                     -- the report item's number (1-based)
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'general',     -- general | application (Covr's fact scope)
+  application_id INTEGER,                    -- Covr's application id, for scope application
+  fact_id INTEGER,                           -- Covr's fact id
+  sent_at TEXT NOT NULL,
+  UNIQUE(session_id, item)
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -131,6 +146,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "polish": True,              # re-check spoken answers with the accurate model for the report
     "input_device": "",          # microphone name; "" = the system default
     "auto_end_seconds": 15,      # this much silence after you've spoken ends your turn
+    "covr_dir": "",              # Covr's folder; "" = settings.default_covr_dir()
 }
 
 SPACE_JSON = ("modes", "rubric", "focus_areas")
@@ -162,6 +178,9 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(turns)")}
         if "lead_ms" not in cols:
             self.db.execute("ALTER TABLE turns ADD COLUMN lead_ms INTEGER")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
+        if "covr_draft" not in cols:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN covr_draft TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self.lock:
@@ -323,8 +342,9 @@ class Store:
 
     def update_session(self, session_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
         v = dict(values)
-        if "report" in v and not isinstance(v["report"], str):
-            v["report"] = json.dumps(v["report"])
+        for k in ("report", "covr_draft"):
+            if k in v and not isinstance(v[k], str):
+                v[k] = json.dumps(v[k])
         self._update("sessions", session_id, v)
         return self.session(session_id)
 
@@ -351,6 +371,16 @@ class Store:
     def update_turn(self, turn_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
         self._update("turns", turn_id, values)
         return self.turn(turn_id)
+
+    # -- Covr exports ---------------------------------------------------------------------------
+    def covr_exports(self, session_id: int) -> list[dict[str, Any]]:
+        return self.all("SELECT * FROM covr_exports WHERE session_id = ? ORDER BY item", (session_id,))
+
+    def add_covr_export(self, session_id: int, item: int, question: str, answer: str, *, scope: str,
+                        application_id: int | None, fact_id: int | None) -> None:
+        self.write("INSERT OR REPLACE INTO covr_exports(session_id, item, question, answer, scope, application_id,"
+                   " fact_id, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (session_id, item, question, answer, scope, application_id, fact_id, now()))
 
     # -- segments (topics) ---------------------------------------------------------------------
     def segments(self, session_id: int) -> list[dict[str, Any]]:
@@ -401,4 +431,5 @@ def decode_session(r: dict[str, Any]) -> dict[str, Any]:
     r = dict(r)
     r["setup"] = _loads(r.get("setup"), {})
     r["report"] = _loads(r.get("report"), None)
+    r["covr_draft"] = _loads(r.get("covr_draft"), None)
     return r

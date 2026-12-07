@@ -14,6 +14,7 @@ export interface Settings {
   polish: boolean;
   input_device: string;
   auto_end_seconds: number;
+  covr_dir: string;
 }
 
 export interface VoiceInfo {
@@ -148,6 +149,8 @@ export interface Setup {
   length: number;
   difficulty: "gentle" | "realistic" | "tough";
   feedback: "as_you_go" | "end";
+  covr_application_id?: number | null;
+  covr_label?: string;
 }
 
 export interface SessionRow {
@@ -217,6 +220,39 @@ export interface Session extends Omit<SessionRow, "score" | "answers" | "color">
   turn_model: string;
   report: Report | null;
   report_model: string;
+  covr_draft: CovrDraft | null;
+}
+
+export interface CovrDraft {
+  answers: { item: number; question: string; answer: string; changes: string }[];
+  model: string;
+  generated_at: string;
+}
+
+export interface CovrExport {
+  id: number;
+  item: number;
+  question: string;
+  answer: string;
+  scope: "general" | "application";
+  application_id: number | null;
+  fact_id: number | null;
+  sent_at: string;
+}
+
+export interface CovrStatus {
+  available: boolean;
+  reason: string;
+  dir: string;
+}
+
+export interface CovrApplication {
+  id: number;
+  company: string;
+  role: string;
+  location: string;
+  status: string;
+  updated_at: string;
 }
 
 export interface Turn {
@@ -249,6 +285,7 @@ export interface SessionDetail {
   session: Session;
   turns: Turn[];
   segments: Segment[];
+  covr_exports: CovrExport[];
   busy: boolean;
   jobs: Job[];
   space: Space | null;

@@ -70,7 +70,7 @@ class FakeClaude:
                 title="Monzo backend interview", summary="You did well overall.", overall_score=7,
                 rubric=[prompts.RubricScore(criterion="Structure", score=4, evidence="I built", comment="Clear.")],
                 strengths=["Specific example"], improvements=["Quantify impact"],
-                items=[prompts.Item(prompt="Tell me about a project", turns=[3], you_said="A habit tracker.",
+                items=[prompts.Item(prompt="Tell me about a project", turns=[2, 3], you_said="A habit tracker.",
                                     worked="Concrete.", improve="Add numbers.", stronger_answer="I built [x]...",
                                     reusable=True, general_question="Tell me about a project you're proud of")],
                 topics=[prompts.Topic(title="Projects", summary="Habit tracker.", key_points=["FastAPI"], first_turn=1,
@@ -81,6 +81,12 @@ class FakeClaude:
                                        modes=["discussion", "teach"],
                                        rubric=[prompts.RubricItem(name="Accuracy", description="Right.")],
                                        focus_areas=["Joints", "Finishes"])
+        elif schema is prompts.CovrDraft:
+            value = prompts.CovrDraft(answers=[
+                prompts.MemoryAnswer(item=1, question="Tell me about a project you're proud of",
+                                     answer="I built a habit tracker with FastAPI and React.",
+                                     changes="You could add how many people use it."),
+                prompts.MemoryAnswer(item=9, question="Not a real item", answer="Dropped.", changes="")])
         else:
             raise AssertionError(f"unexpected schema {schema}")
         return Result(value, model, None, 1.0)

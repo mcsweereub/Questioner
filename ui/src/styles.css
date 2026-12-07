@@ -375,3 +375,15 @@
 .qst-mic-text { display: grid; gap: 1px; }
 .qst-pulse.on.mine { background: var(--qst-accent); }
 .qst-bubble.mine.live { border: 1px dashed color-mix(in srgb, var(--qst-accent) 45%, transparent); }
+
+/* Send to Covr */
+.qst .qst-wrap { flex-wrap: wrap; }
+.qst .qst-reading { font-family: var(--qst-font-reading); font-size: 15px; line-height: 1.6; margin: 0 0 6px; }
+.qst-covr-row { border-left: 3px solid transparent; }
+.qst-covr-row.on { border-left-color: var(--sp, var(--qst-accent)); }
+.qst-covr-row header { margin-bottom: 10px; }
+.qst .qst-covr-q { font-weight: 600; }
+.qst-covr-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 22px; }
+.qst-covr-cols h4 { margin: 0 0 6px; }
+.qst-covr-said { max-height: 220px; overflow: auto; }
+.qst mark.qst-new-word { background: color-mix(in srgb, var(--qst-warning) 28%, transparent); color: inherit; border-radius: 3px; padding: 0 1px; }

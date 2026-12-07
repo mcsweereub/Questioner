@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import APP_ID, claude, extract, prompts, report, voice
+from .. import APP_ID, claude, covr, extract, prompts, report, voice
 from .. import settings as paths
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs, QueueFull
@@ -48,6 +48,7 @@ class SettingsIn(Strict):
     polish: bool | None = None
     input_device: str | None = Field(default=None, max_length=200)
     auto_end_seconds: int | None = Field(default=None, ge=5, le=60)
+    covr_dir: str | None = Field(default=None, max_length=400)
 
 
 class RubricIn(Strict):
@@ -117,6 +118,8 @@ class SessionIn(Strict):
     length: int = Field(default=6, ge=1, le=60)
     difficulty: Literal["gentle", "realistic", "tough"] = "realistic"
     feedback: Literal["as_you_go", "end"] = "as_you_go"
+    covr_application_id: int | None = Field(default=None, ge=1)  # started from a Covr application
+    covr_label: str = Field(default="", max_length=200)
 
 
 class TurnIn(Strict):
@@ -144,6 +147,23 @@ class TurnPatch(Strict):
     text: str = Field(max_length=20_000)
 
 
+class CovrImportIn(Strict):
+    space_id: int
+    application_id: int = Field(ge=1)
+
+
+class CovrSendItem(Strict):
+    item: int = Field(ge=1, le=200)
+    question: str = Field(min_length=1, max_length=300)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+class CovrSendIn(Strict):
+    items: list[CovrSendItem] = Field(min_length=1, max_length=50)
+    scope: Literal["general", "application"] = "general"
+    application_id: int | None = Field(default=None, ge=1)
+
+
 class SessionPatch(Strict):
     title: str = Field(min_length=1, max_length=120)
 
@@ -157,14 +177,15 @@ def _decode(b64: str) -> bytes:
 
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
                static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
-               speech: voice.Voice | None = None):
+               speech: voice.Voice | None = None, covr_app: covr.Covr | None = None):
     """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
     manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
-    one with a fake microphone and transcriber)."""
+    one with a fake microphone and transcriber). `covr_app`: Covr's CLI (tests pass one with a fake runner)."""
     complete_fn = complete or claude.complete
     job_runner = jobs or Jobs()
     calls = live or Live(store)
     mic = speech or voice.Voice()
+    cv_link = covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or ""))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -216,6 +237,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     def session_detail(s: dict[str, Any]) -> dict[str, Any]:
         return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
                 "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
+                "covr_exports": store.covr_exports(s["id"]),
                 "space": store.space(s["space_id"]) if s.get("space_id") else None}
 
     @app.get("/health")
@@ -309,6 +331,18 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if s["key"] not in BUILTIN_BY_KEY:
             raise HTTPException(422, "Only built-in spaces can be reset.")
         return {"space": store.reset_space(space_id)}
+
+    @app.post("/api/spaces/{space_id}/copy")
+    def copy_space(space_id: int) -> dict[str, Any]:
+        """Your own copy of a space (with its resources; memory and sessions stay with the original)."""
+        s = space_or_404(space_id)
+        v = {k: s[k] for k in ("description", "persona", "modes", "default_mode", "rubric", "focus_areas",
+                               "context_label", "turn_model", "report_model", "color")}
+        v["name"] = f"{s['name']} (copy)"[:60]
+        new = store.add_space(v)
+        for r in store.resources(space_id):
+            store.add_resource(new["id"], r["title"], r["text"], filename=r["filename"], use_by_default=r["use_by_default"])
+        return {"space": store.space(new["id"])}
 
     @app.delete("/api/spaces/{space_id}")
     def delete_space(space_id: int) -> dict[str, Any]:
@@ -457,6 +491,110 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         calls.close(session_id)
         store.delete_session(session_id)
         return {"ok": True}
+
+    # -- Covr: start from an application, send answers to its memory --------------------------------
+    def covr_call(fn, *args):
+        try:
+            return fn(*args)
+        except covr.CovrError as e:
+            raise HTTPException(502, str(e)) from e
+
+    @app.get("/api/covr")
+    def covr_status() -> dict[str, Any]:
+        return cv_link.status()
+
+    @app.get("/api/covr/applications")
+    def covr_applications() -> dict[str, Any]:
+        return {"applications": covr_call(cv_link.applications)}
+
+    @app.post("/api/covr/import")
+    def covr_import(body: CovrImportIn) -> dict[str, Any]:
+        """A Covr application's job advert, company research and CV become resources of the space
+        (updated in place if imported before), ready to tick for a mock interview."""
+        space = space_or_404(body.space_id)
+        data = covr_call(cv_link.application, body.application_id)
+        a, cv = data.get("application") or {}, data.get("cv") or {}
+        role, company = (a.get("role") or "").strip(), (a.get("company") or "").strip()
+        label = " at ".join(x for x in (role, company) if x) or f"Covr application {body.application_id}"
+        wanted = [(f"Job advert: {label}", a.get("jd") or ""),
+                  (f"Company research: {company or label}", a.get("company_brief") or ""),
+                  (f"CV: {cv.get('title') or 'from Covr'}", cv.get("text") or "")]
+        existing = {r["title"]: r for r in store.resources(space["id"])}
+        out = []
+        for title, text in wanted:
+            text = text.strip()[:200_000]
+            if not text:
+                continue
+            title = title[:200]
+            if title in existing:
+                out.append(store.update_resource(existing[title]["id"], {"text": text}))
+            else:
+                out.append(store.add_resource(space["id"], title, text, filename="Covr"))
+        context = label + (f", {a['location'].strip()}" if (a.get("location") or "").strip() else "")
+        return {"resources": out, "context": context, "application": {"id": body.application_id, "label": label}}
+
+    def answer_items(s: dict[str, Any]) -> list[dict[str, Any]]:
+        """The report's answers with the user's exact words (only items where they said something)."""
+        rep = s.get("report") or {}
+        by_idx = {t["idx"]: t for t in store.turns(s["id"])}
+        out = []
+        for n, it in enumerate(rep.get("items") or [], 1):
+            words = [by_idx[i]["text"].strip() for i in it.get("turns") or []
+                     if i in by_idx and by_idx[i]["speaker"] == "you" and by_idx[i]["kind"] == "speech"
+                     and by_idx[i]["text"].strip()]
+            if words:
+                out.append({"item": n, "prompt": it.get("prompt", ""), "general_question": it.get("general_question", ""),
+                            "words": "\n\n".join(words)})
+        return out
+
+    @app.post("/api/sessions/{session_id}/covr/draft")
+    def covr_draft(session_id: int) -> dict[str, Any]:
+        """Claude tidies each answer into a memory entry (nothing invented, no placeholders), for review."""
+        s = session_or_404(session_id)
+        if not s.get("report"):
+            raise HTTPException(409, "Write the report first.")
+        if MODES[s["mode"]].report != "answers":
+            raise HTTPException(422, "Only question-and-answer sessions (interviews, pitches) can go to Covr.")
+        items = answer_items(s)
+        if not items:
+            raise HTTPException(422, "There are no answers to send.")
+        space = store.space(s["space_id"]) if s.get("space_id") else None
+        settings = store.settings()
+        model = claude.choose_model((space or {}).get("report_model") or settings.get("report_model"))
+
+        def work(job: Job) -> dict[str, Any]:
+            job.note(f"Claude is writing up your answers with {model.replace('claude-', '')}…")
+            r = complete_fn(prompts.covr_draft_system(settings.get("spelling", "british")), prompts.covr_draft_user(items),
+                            prompts.CovrDraft, model=model, feature="covr-draft")
+            if r.value is None:
+                raise JobError(r.error or "Drafting failed.")
+            valid = {i["item"] for i in items}
+            answers = [a.model_dump() for a in r.value.answers if a.item in valid and a.answer.strip()]
+            store.update_session(session_id, {"covr_draft": {"answers": answers, "model": model, "generated_at": now()}})
+            return {"session_id": session_id, "answers": len(answers)}
+
+        return submit("covr-draft", "Writing up answers for Covr", work, session_id=session_id)
+
+    @app.post("/api/sessions/{session_id}/covr/send")
+    def covr_send(session_id: int, body: CovrSendIn) -> dict[str, Any]:
+        """Add the reviewed answers to Covr's memory (source "practice"). Each answer goes once."""
+        s = session_or_404(session_id)
+        if body.scope == "application" and not body.application_id:
+            raise HTTPException(422, "Pick the Covr application these answers are for.")
+        sent = {e["item"] for e in store.covr_exports(session_id)}
+        again = sorted({i.item for i in body.items} & sent)
+        if again:
+            raise HTTPException(409, f"Already sent to Covr: answer {', '.join(map(str, again))}.")
+        if len({i.item for i in body.items}) != len(body.items):
+            raise HTTPException(422, "Each answer can only be sent once.")
+        app_id = body.application_id if body.scope == "application" else None
+        facts = [{"question": i.question.strip(), "answer": i.answer.strip(), "scope": body.scope,
+                  **({"application_id": app_id} if app_id else {})} for i in body.items]
+        added = covr_call(cv_link.add_facts, facts)
+        for i, f in zip(body.items, added + [{}] * (len(body.items) - len(added)), strict=True):
+            store.add_covr_export(session_id, i.item, i.question.strip(), i.answer.strip(), scope=body.scope,
+                                  application_id=app_id, fact_id=f.get("id"))
+        return {"covr_exports": store.covr_exports(s["id"])}
 
     # -- voice: microphone + local speech recognition --------------------------------------------
     @app.get("/api/voice")
