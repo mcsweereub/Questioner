@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS turns (
   kind TEXT NOT NULL DEFAULT 'speech',       -- speech | start | hint | skip | resume
   text TEXT NOT NULL DEFAULT '',
   spoken INTEGER NOT NULL DEFAULT 0,         -- 1 = you said it (voice), 0 = typed
-  audio_ms INTEGER,                          -- length of your speech, for pace
+  audio_ms INTEGER,                          -- length of your speech (first to last word), for pace
+  lead_ms INTEGER,                           -- quiet time before you started speaking ("thinking time")
   edited INTEGER NOT NULL DEFAULT 0,         -- you corrected the transcript
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -124,6 +125,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voice": "",                 # speech synthesis voice name; "" = the system default
     "speech_rate": 1.0,          # 0.7 .. 1.4
     "name": "",                  # what Claude calls you ("" = it doesn't use a name)
+    "voice_input": True,         # answer by speaking (microphone + local Whisper)
+    "hands_free": True,          # start listening as soon as Claude has finished speaking
+    "stt_model": "base.en",      # the live speech model (voice.MODELS)
+    "polish": True,              # re-check spoken answers with the accurate model for the report
+    "input_device": "",          # microphone name; "" = the system default
+    "auto_end_seconds": 15,      # this much silence after you've spoken ends your turn
 }
 
 SPACE_JSON = ("modes", "rubric", "focus_areas")
@@ -146,8 +153,15 @@ class Store:
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.db.commit()
         self.seed_builtins()
+
+    def _migrate(self) -> None:
+        """Columns added after the first release."""
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(turns)")}
+        if "lead_ms" not in cols:
+            self.db.execute("ALTER TABLE turns ADD COLUMN lead_ms INTEGER")
 
     def close(self) -> None:
         with self.lock:
@@ -325,13 +339,13 @@ class Store:
         return self.one("SELECT * FROM turns WHERE id = ?", (turn_id,))
 
     def add_turn(self, session_id: int, speaker: str, text: str, *, kind: str = "speech", spoken: bool = False,
-                 audio_ms: int | None = None, error: str = "") -> dict[str, Any]:
+                 audio_ms: int | None = None, lead_ms: int | None = None, error: str = "") -> dict[str, Any]:
         t = now()
         with self.lock:
             r = self.one("SELECT COALESCE(MAX(idx), 0) + 1 AS n FROM turns WHERE session_id = ?", (session_id,))
-            tid = self.write("INSERT INTO turns(session_id, idx, speaker, kind, text, spoken, audio_ms, error, created_at, updated_at)"
-                             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                             (session_id, r["n"] if r else 1, speaker, kind, text, int(spoken), audio_ms, error, t, t))
+            tid = self.write("INSERT INTO turns(session_id, idx, speaker, kind, text, spoken, audio_ms, lead_ms, error,"
+                             " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (session_id, r["n"] if r else 1, speaker, kind, text, int(spoken), audio_ms, lead_ms, error, t, t))
         return self.turn(tid)  # type: ignore[return-value]
 
     def update_turn(self, turn_id: int, values: dict[str, Any]) -> dict[str, Any] | None:

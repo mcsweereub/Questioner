@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import APP_ID, claude, extract, prompts, report
+from .. import APP_ID, claude, extract, prompts, report, voice
 from .. import settings as paths
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs, QueueFull
@@ -42,6 +42,12 @@ class SettingsIn(Strict):
     voice: str | None = Field(default=None, max_length=200)
     speech_rate: float | None = Field(default=None, ge=0.7, le=1.4)
     name: str | None = Field(default=None, max_length=80)
+    voice_input: bool | None = None
+    hands_free: bool | None = None
+    stt_model: Literal["small.en", "base.en", "tiny.en"] | None = None
+    polish: bool | None = None
+    input_device: str | None = Field(default=None, max_length=200)
+    auto_end_seconds: int | None = Field(default=None, ge=5, le=60)
 
 
 class RubricIn(Strict):
@@ -118,6 +124,16 @@ class TurnIn(Strict):
     text: str = Field(default="", max_length=20_000)
     spoken: bool = False
     audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    lead_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    recording_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")  # spoken: re-check it afterwards
+
+
+class VoiceStartIn(Strict):
+    session_id: int
+
+
+class VoiceIdIn(Strict):
+    id: str = Field(pattern=r"^[a-f0-9]{12}$")
 
 
 class EndIn(Strict):
@@ -140,16 +156,20 @@ def _decode(b64: str) -> bytes:
 
 
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
-               static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None):
+               static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
+               speech: voice.Voice | None = None):
     """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
-    manager (tests pass one with a fake conversation factory)."""
+    manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
+    one with a fake microphone and transcriber)."""
     complete_fn = complete or claude.complete
     job_runner = jobs or Jobs()
     calls = live or Live(store)
+    mic = speech or voice.Voice()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
+        mic.cancel()
         calls.close_all()
         store.close()
 
@@ -180,9 +200,22 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         except QueueFull as e:
             raise HTTPException(429, str(e)) from e
 
+    def drop_recording(session_id: int) -> None:
+        rec = mic.current
+        if rec and rec.session_id == session_id:
+            mic.cancel(rec.id)
+
+    def recheck(rec_id: str, turn_id: int) -> None:
+        """Re-transcribe a spoken answer with the accurate model; replace the text unless you fixed it."""
+        def done(text: str) -> None:
+            t = store.turn(turn_id)
+            if t and not t["edited"] and text and text != t["text"]:
+                store.update_turn(turn_id, {"text": text})
+        mic.polish(rec_id, done)
+
     def session_detail(s: dict[str, Any]) -> dict[str, Any]:
         return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
-                "busy": calls.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
+                "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
                 "space": store.space(s["space_id"]) if s.get("space_id") else None}
 
     @app.get("/health")
@@ -356,12 +389,15 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if body.kind == "speech" and not body.text.strip():
             raise HTTPException(422, "Say or type something first.")
         try:
-            events = calls.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms)
+            events = calls.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms,
+                                lead_ms=body.lead_ms)
         except Busy as e:
             raise HTTPException(409, str(e)) from e
 
         def lines() -> Iterator[bytes]:
             for ev in events:
+                if ev["type"] == "user" and body.recording_id and store.settings().get("polish", True):
+                    recheck(body.recording_id, ev["turn"]["id"])
                 yield (json.dumps(ev) + "\n").encode()
 
         return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
@@ -377,14 +413,20 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         return {"turn": store.update_turn(turn_id, {"text": body.text.strip(), "edited": 1})}
 
     def report_job(session_id: int) -> dict[str, Any]:
-        return submit("report", "Writing your report", lambda job: report.build(store, complete_fn, session_id, job),
-                      session_id=session_id)
+        def work(job: Job) -> dict[str, Any]:
+            if mic.polisher.busy(session_id):
+                job.note("Re-checking your spoken answers…")
+                mic.polisher.wait(session_id)
+            return report.build(store, complete_fn, session_id, job)
+
+        return submit("report", "Writing your report", work, session_id=session_id)
 
     @app.post("/api/sessions/{session_id}/end")
     def end_session(session_id: int, body: EndIn) -> dict[str, Any]:
         s = session_or_404(session_id)
         if calls.busy(session_id):
             raise HTTPException(409, "Claude is still answering; end the session when it has finished.")
+        drop_recording(session_id)
         calls.close(session_id)
         if s["status"] == "live":
             s = store.update_session(session_id, {"status": "ended", "ended_at": now()}) or s
@@ -411,8 +453,69 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.delete("/api/sessions/{session_id}")
     def delete_session(session_id: int) -> dict[str, Any]:
         session_or_404(session_id)
+        drop_recording(session_id)
         calls.close(session_id)
         store.delete_session(session_id)
+        return {"ok": True}
+
+    # -- voice: microphone + local speech recognition --------------------------------------------
+    @app.get("/api/voice")
+    def voice_info() -> dict[str, Any]:
+        ok, why = mic.available()
+        t = mic.transcriber
+        return {"available": ok, "reason": why, "devices": voice.input_devices() if ok else [],
+                "models": [{"id": m, "label": label} for m, label in voice.MODELS],
+                "model": t.model_name, "model_status": t.status, "model_error": t.error,
+                "polish_model": voice.POLISH_MODEL, "polish_status": mic.polisher.transcriber.status,
+                "models_dir": str(voice.models_dir())}
+
+    @app.post("/api/voice/prepare")
+    def voice_prepare() -> dict[str, Any]:
+        """Load the speech model in the background (the first time, it downloads)."""
+        ok, why = mic.available()
+        if not ok:
+            raise HTTPException(503, why)
+        settings = store.settings()
+        mic.prepare(settings.get("stt_model") or voice.DEFAULT_MODEL, recheck=bool(settings.get("polish", True)))
+        return {"model": mic.transcriber.model_name, "model_status": mic.transcriber.status}
+
+    @app.post("/api/voice/start")
+    def voice_start(body: VoiceStartIn) -> dict[str, Any]:
+        s = session_or_404(body.session_id)
+        if s["status"] != "live":
+            raise HTTPException(409, "This session has ended.")
+        ok, why = mic.available()
+        if not ok:
+            raise HTTPException(503, why)
+        settings = store.settings()
+        setup = s.get("setup") or {}
+        vocab = voice.vocabulary(" ".join([setup.get("context", ""), *(setup.get("focus") or [])]),
+                                 *(r["text"][:20_000] for r in report.session_resources(store, s)))
+        try:
+            rec = mic.start(s["id"], model=settings.get("stt_model") or voice.DEFAULT_MODEL,
+                            device=settings.get("input_device") or "", vocab=vocab,
+                            auto_end_seconds=int(settings.get("auto_end_seconds") or voice.AUTO_END_SECONDS))
+        except voice.VoiceError as e:
+            raise HTTPException(503, str(e)) from e
+        return {"recording": rec.snapshot()}
+
+    @app.get("/api/voice/state")
+    def voice_state() -> dict[str, Any]:
+        """Polled while recording: level, speaking, silence, the transcript so far."""
+        rec = mic.current
+        return {"recording": rec.snapshot() if rec else None}
+
+    @app.post("/api/voice/stop")
+    def voice_stop(body: VoiceIdIn) -> dict[str, Any]:
+        """Stop listening and return the answer's text (transcribing the last phrase first)."""
+        try:
+            return mic.stop(body.id)
+        except voice.VoiceError as e:
+            raise HTTPException(409, str(e)) from e
+
+    @app.post("/api/voice/cancel")
+    def voice_cancel(body: VoiceIdIn) -> dict[str, Any]:
+        mic.cancel(body.id)
         return {"ok": True}
 
     # -- jobs ----------------------------------------------------------------------------------

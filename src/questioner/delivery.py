@@ -1,6 +1,7 @@
 """Delivery measured from the transcript, not guessed by Claude: answer lengths, pace, filler words.
 
-Pace needs audio lengths, so it only appears for spoken answers. Filler words are counted from the
+Pace and thinking time (the pause before you start speaking) need audio timings, so they only
+appear for spoken answers. Filler words are counted from the
 transcript; speech recognition drops some of them, so treat the count as a floor.
 """
 
@@ -31,6 +32,7 @@ def delivery(turns: list[dict[str, Any]]) -> dict[str, Any]:
     spoken = [(words(t["text"]), t["audio_ms"]) for t in ans if t.get("spoken") and (t.get("audio_ms") or 0) > 3000]
     spoken_words = sum(w for w, _ in spoken)
     spoken_min = sum(ms for _, ms in spoken) / 60000
+    leads = [t["lead_ms"] for t in ans if t.get("spoken") and t.get("lead_ms") is not None]
     out: dict[str, Any] = {
         "answers": len(ans),
         "total_words": total,
@@ -41,6 +43,7 @@ def delivery(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "fillers_per_100": round(100 * fillers / total, 1) if total else 0,
         "spoken_answers": len(spoken),
         "wpm": round(spoken_words / spoken_min) if spoken_min > 0.2 else None,
+        "avg_lead_seconds": round(sum(leads) / len(leads) / 1000, 1) if leads else None,
         "per_answer": [{"turn": t["idx"], "words": c, "seconds": round((t.get("audio_ms") or 0) / 1000) or None}
                        for t, c in zip(ans, counts, strict=True)],
     }

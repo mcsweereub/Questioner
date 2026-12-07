@@ -8,6 +8,51 @@ export interface Settings {
   voice: string;
   speech_rate: number;
   name: string;
+  voice_input: boolean;
+  hands_free: boolean;
+  stt_model: "small.en" | "base.en" | "tiny.en";
+  polish: boolean;
+  input_device: string;
+  auto_end_seconds: number;
+}
+
+export interface VoiceInfo {
+  available: boolean;
+  reason: string;
+  devices: { index: number; name: string; default: boolean }[];
+  models: { id: string; label: string }[];
+  model: string;
+  model_status: "idle" | "loading" | "ready" | "error";
+  model_error: string;
+  models_dir: string;
+  polish_model: string;
+  polish_status: string;
+}
+
+export interface RecordingState {
+  id: string;
+  session_id: number;
+  level: number;
+  speaking: boolean;
+  elapsed_ms: number;
+  silence_ms: number;
+  has_speech: boolean;
+  auto_end: boolean;
+  auto_end_ms: number;
+  pending: number;
+  text: string;
+  errors: string[];
+  model_status: string;
+  model_error: string;
+}
+
+export interface VoiceResult {
+  id: string;
+  text: string;
+  audio_ms: number;
+  lead_ms: number | null;
+  error: string;
+  finish_ms: number;
 }
 
 export interface Job {
@@ -149,6 +194,7 @@ export interface Delivery {
   fillers_per_100?: number;
   spoken_answers?: number;
   wpm?: number | null;
+  avg_lead_seconds?: number | null;
   per_answer?: { turn: number; words: number; seconds: number | null }[];
 }
 
@@ -182,6 +228,7 @@ export interface Turn {
   text: string;
   spoken: number;
   audio_ms: number | null;
+  lead_ms: number | null;
   edited: number;
   error: string;
   created_at: string;

@@ -246,7 +246,11 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
             <button className="qst-primary qst-big" onClick={start} disabled={starting}>
               {starting ? <Spinner /> : null} Start {modeInfo?.name.toLowerCase() ?? "session"}
             </button>
-            <p className="qst-muted qst-small">Claude speaks first. Type your answers (voice comes next); press Enter to send.</p>
+            <p className="qst-muted qst-small">
+              {shell.status?.settings.voice_input
+                ? `Claude speaks first. Answer out loud, then press Space (or pause for ${shell.status.settings.auto_end_seconds} s). You can type instead at any time.`
+                : "Claude speaks first. Type your answers and press Enter to send."}
+            </p>
           </div>
         </div>
       </div>

@@ -77,12 +77,13 @@ appended to an existing topic note. The storage or API for that waits until MyHu
 - **Hearing you**: the backend records the microphone (`sounddevice`), because MyHub's module browser denies
   microphone permission to pages. Speech recognition runs locally with **faster-whisper** (private, free,
   offline). Phrases are transcribed *while you speak* (voice activity detection splits them), so when you
-  finish only the last phrase is left to do. Models: `base.en` by default (quick on this CPU), `small.en`
-  for accuracy (Settings). A one-off download of about 150–500 MB.
+  finish only the last phrase is left to do. Models: `base.en` live by default (quick on this CPU), then
+  `small.en` re-checks each answer in the background (the Polisher) and replaces the text unless you edited
+  it; the report waits for pending re-checks. A one-off download of about 150–500 MB.
 - **Ending your turn** (agreed 2026-12-07): press **Space** or **Done**, or it ends by itself after
   **15 seconds of silence**. Interview answers have thinking pauses, so shorter automatic cut-offs aren't used.
 - **Claude speaking**: the browser's speech synthesis. Speech starts on the first sentence while the rest is
-  still arriving. Talking or pressing Space interrupts it. The automatic voice is always a voice installed on
+  still arriving. Pressing Space interrupts it (the mic isn't open while Claude talks: no echo cancellation). The automatic voice is always a voice installed on
   this PC. Edge's "Online (Natural)" voices send the text to Microsoft, so they're only used if you pick one.
   Better-sounding local voices (Piper) can be added later.
 
@@ -94,9 +95,12 @@ Measured on this laptop with real Claude (2026-12-07):
    opening line's first word arrived in 0.65 s. *Built.*
 3. **Streamed replies spoken sentence by sentence**: later turns reached the first word in 0.5–0.8 s (one
    took 2.8 s) on Sonnet 5.5. *Built.*
-4. **Transcribe while you speak** (step 2): voice activity detection cuts your answer into phrases, and
-   Whisper transcribes each one as soon as it ends. When you finish, only the last phrase (≈1 s of work) is
-   left, so the expected total gap is about 2–3 s.
+4. **Transcribe while you speak**: voice activity detection cuts your answer into phrases (700 ms pause),
+   and Whisper transcribes each one as soon as it ends. After 450 ms of quiet a provisional snapshot of the
+   current phrase is transcribed too, if the worker is idle, and reused if you then stop. *Built.* Measured:
+   Space → text 0.01 s, Claude's first word 1.0–1.6 s after Space. `small.en` live was too slow (each
+   snapshot ~1.8 s, so they queued up and Space → text grew to 2.6 s), hence `base.en` live plus the
+   background `small.en` re-check (~8 s, e.g. "pi test" → "PyTest").
 5. **Possible later: a speculative reply.** During a pause of over 2 s, draft the reply from the partial
    transcript in a second process. If you then end your turn without saying more, it can be spoken at once.
    This costs extra tokens, so it would be a setting, and it's only worth it if step 4 still feels slow.
@@ -118,7 +122,7 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
 1. ✅ **Skeleton + typed sessions** (2026-12-07): project, hub contract, store, Claude wrapper (streaming), built-in spaces,
    setup → conversation → report, all with typing. This proves the conversation and report quality before
    voice is added.
-2. **Voice**: microphone capture, streaming Whisper, speech synthesis, turn-taking, barge-in, delivery
+2. ✅ **Voice** (2026-12-07): microphone capture, streaming Whisper, speech synthesis, turn-taking, barge-in, delivery
    stats.
 3. **Spaces**: editor, resources (upload/extract), focus areas, space memory, "draft a space with Claude".
 4. **Covr**: the CLI in Covr, Send to Covr review screen, start from a Covr application.

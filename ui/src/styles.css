@@ -365,3 +365,13 @@
 .qst-res-edit > button { width: auto; }
 .qst-res-edit textarea { margin: 0; font-size: 13px; }
 .qst .qst-clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* voice */
+.qst-mic-row { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
+.qst .qst-mic { width: 54px; height: 54px; border-radius: 50%; padding: 0; justify-content: center; flex: none; background: var(--qst-surface); border: 2px solid var(--qst-line-strong); color: var(--qst-fg); transition: box-shadow .08s linear, background .15s; }
+.qst .qst-mic:hover:not(:disabled) { border-color: var(--qst-accent); color: var(--qst-accent); background: var(--qst-surface); }
+.qst .qst-mic.on, .qst .qst-mic.on:hover:not(:disabled) { background: var(--qst-accent); border-color: var(--qst-accent); color: var(--qst-on-accent); box-shadow: 0 0 0 calc(var(--lvl, 0) * 16px) color-mix(in srgb, var(--qst-accent) 25%, transparent); }
+@media (prefers-reduced-motion: reduce) { .qst .qst-mic.on { box-shadow: 0 0 0 4px color-mix(in srgb, var(--qst-accent) 25%, transparent); } }
+.qst-mic-text { display: grid; gap: 1px; }
+.qst-pulse.on.mine { background: var(--qst-accent); }
+.qst-bubble.mine.live { border: 1px dashed color-mix(in srgb, var(--qst-accent) 45%, transparent); }

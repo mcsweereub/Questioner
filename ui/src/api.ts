@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Catalogue, Job, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent } from "./types";
+import type { Catalogue, Job, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -53,7 +53,7 @@ export function createApi(base: string, token?: string) {
   /** One conversation turn: the reply streams back as NDJSON events (read with fetch, never a URL token). */
   async function turn(
     sessionId: number,
-    body: { kind?: string; text?: string; spoken?: boolean; audio_ms?: number },
+    body: { kind?: string; text?: string; spoken?: boolean; audio_ms?: number; lead_ms?: number | null; recording_id?: string },
     onEvent: (e: TurnEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
@@ -113,6 +113,13 @@ export function createApi(base: string, token?: string) {
     rerunReport: (id: number) => call<JobRes>("POST", `/api/sessions/${id}/report`),
     reopenSession: (id: number) => call<SessionDetail>("POST", `/api/sessions/${id}/reopen`),
     deleteSession: (id: number) => call<{ ok: boolean }>("DELETE", `/api/sessions/${id}`),
+
+    voice: () => get<VoiceInfo>("/api/voice"),
+    voicePrepare: () => call<{ model: string; model_status: string }>("POST", "/api/voice/prepare"),
+    voiceStart: (session_id: number) => call<{ recording: RecordingState }>("POST", "/api/voice/start", { session_id }),
+    voiceState: () => get<{ recording: RecordingState | null }>("/api/voice/state"),
+    voiceStop: (id: string) => call<VoiceResult>("POST", "/api/voice/stop", { id }),
+    voiceCancel: (id: string) => call<{ ok: boolean }>("POST", "/api/voice/cancel", { id }),
 
     job: (id: string) => get<{ job: Job }>(`/api/jobs/${id}`),
     cancelJob: (id: string) => call<{ ok: boolean }>("POST", `/api/jobs/${id}/cancel`),

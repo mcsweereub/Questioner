@@ -32,8 +32,14 @@ itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
 - Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).
-- Microphone (step 2): MyHub's module browser denies permission requests, so capture must be in the
-  backend (sounddevice + faster-whisper), not getUserMedia. Turn ends on Space/Done or 15 s of silence.
+- Microphone (`voice.py`): MyHub's module browser denies permission requests, so capture must be in the
+  backend (sounddevice, WASAPI devices, resampled to 16 kHz + faster-whisper), not getUserMedia. Turn ends
+  on Space/Done or `auto_end_seconds` (15) of silence; Esc cancels. Audio is never stored. Phrases are
+  transcribed while the user talks; provisional snapshots only when the worker is idle, and the segmenter
+  resets its snapshot state only if the snapshot was accepted (otherwise words get dropped). Live model
+  `base.en` by default; the `Polisher` re-checks each answer with `small.en` and replaces the turn text
+  only if it wasn't edited; the report waits for pending re-checks. Tests (test_voice.py) feed synthetic
+  audio and a fake transcriber: never a real mic or model.
 - UI styles stay scoped under `.qst` with `--qst-*` tokens mapped from `--hub-*` (also MyHub's
   `--hub-text`/`--hub-subtext`). Base copied from Covr's styles.css. No global CSS, no router touching the
   URL. Fonts bundled. `--sp` = the current space's palette colour.

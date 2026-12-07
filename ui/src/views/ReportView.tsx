@@ -286,11 +286,16 @@ function Delivery({ d }: { d: DeliveryStats }) {
           <dd>{d.wpm ? `${d.wpm} wpm` : "—"}</dd>
         </div>
         <div>
+          <dt>Thinking time</dt>
+          <dd>{d.avg_lead_seconds != null ? `${d.avg_lead_seconds} s` : "—"}</dd>
+        </div>
+        <div>
           <dt>Filler words</dt>
           <dd>{d.fillers ? `${d.fillers} (${d.fillers_per_100}/100)` : "0"}</dd>
         </div>
       </dl>
-      {!d.wpm && <p className="qst-muted qst-small">Pace is measured from spoken answers; these were typed.</p>}
+      {!d.wpm && <p className="qst-muted qst-small">Pace and thinking time are measured from spoken answers; these were typed.</p>}
+      {d.avg_lead_seconds != null && <p className="qst-muted qst-small">Thinking time: the average pause before you started speaking, from when the microphone opened.</p>}
       {d.per_answer && d.per_answer.length > 1 && (
         <table className="qst-table qst-bars" aria-label="Words per answer">
           <tbody>

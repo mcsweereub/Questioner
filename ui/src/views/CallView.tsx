@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
+import { useRecorder } from "../recorder";
 import { Speaker } from "../speech";
-import type { Session, Space, Turn, TurnEvent } from "../types";
+import type { Session, Space, Turn, TurnEvent, VoiceInfo } from "../types";
 import { AutoText, ErrorNote, MODE_NAMES, Spinner, slot } from "../ui";
 
 type Phase = "loading" | "thinking" | "streaming" | "you";
+type TurnBody = { kind?: string; text?: string; spoken?: boolean; audio_ms?: number; lead_ms?: number | null; recording_id?: string };
+
+/** After Claude stops speaking, wait this long before opening the microphone (the speaker's tail). */
+const LISTEN_DELAY_MS = 350;
 
 function clock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isContentEditable || ["TEXTAREA", "INPUT", "SELECT"].includes(el.tagName));
+
 export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionId: number; onEnded: () => void }) {
   const api = useApi();
+  const settings = shell.status?.settings;
   const [session, setSession] = useState<Session | null>(null);
   const [space, setSpace] = useState<Space | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -22,17 +30,25 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
   const [speaking, setSpeaking] = useState(false);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [closed, setClosed] = useState(false); // Claude wrapped the session up
   const [ending, setEnding] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(null);
-  const settings = shell.status?.settings;
   const [voiceOn, setVoiceOn] = useState(settings?.speak_replies ?? true);
+  const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
+  const [armed, setArmed] = useState(false); // hands-free: listen once Claude has finished speaking
   const speaker = useRef(new Speaker());
   const input = useRef<HTMLTextAreaElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const started = useRef(false);
+  const finishRef = useRef<() => void>(() => undefined);
+  const mic = useRecorder(api, sessionId, () => finishRef.current());
 
+  const micWanted = (settings?.voice_input ?? true) && !!vinfo?.available;
+  const handsFree = micWanted && (settings?.hands_free ?? true);
+
+  // -- speech out ----------------------------------------------------------------------------
   useEffect(() => {
     const sp = speaker.current;
     sp.voice = settings?.voice ?? "";
@@ -41,27 +57,46 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
     sp.onStart = () => setSpeaking(true);
     sp.onIdle = () => setSpeaking(false);
   }, [settings?.voice, settings?.speech_rate, voiceOn]);
-
   useEffect(() => {
     const sp = speaker.current;
     return () => sp.cancel();
   }, []);
 
+  // -- speech in: check the microphone and warm the model ------------------------------------
+  useEffect(() => {
+    if (!(settings?.voice_input ?? true)) return;
+    let alive = true;
+    let timer = 0;
+    const check = () =>
+      api.voice().then((v) => {
+        if (!alive) return;
+        setVinfo(v);
+        if (v.available && v.model_status === "loading") timer = window.setTimeout(check, 1500);
+      }, () => undefined);
+    api.voicePrepare().then(check, check);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [api, settings?.voice_input]);
+
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, []);
-
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: "end", behavior: "smooth" });
-  }, [turns.length, stream]);
+  }, [turns.length, stream, mic.rec?.text]);
 
+  // -- a turn --------------------------------------------------------------------------------
   const run = useCallback(
-    async (body: { kind?: string; text?: string; spoken?: boolean; audio_ms?: number }) => {
+    async (body: TurnBody) => {
       speaker.current.cancel();
       setError(null);
+      setNote(null);
       setPhase("thinking");
       setStream("");
+      let replied = false;
       const onEvent = (e: TurnEvent) => {
         if (e.type === "user") setTurns((t) => [...t, e.turn]);
         else if (e.type === "delta") {
@@ -73,13 +108,12 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
           setTurns((t) => [...t, e.turn]);
           setStream("");
           if (e.ended) setClosed(true);
-          setPhase("you");
+          replied = !e.ended;
         } else if (e.type === "error") {
           speaker.current.flush();
           if (e.turn) setTurns((t) => [...t, e.turn!]);
           setStream("");
           setError(e.message);
-          setPhase("you");
         }
       };
       try {
@@ -89,9 +123,10 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
         setStream("");
       }
       setPhase("you");
-      window.setTimeout(() => input.current?.focus(), 0);
+      setArmed(replied);
+      if (!replied || !handsFree) window.setTimeout(() => input.current?.focus(), 0);
     },
-    [api, sessionId],
+    [api, sessionId, handsFree],
   );
 
   // Load the session; open it if nothing has been said yet.
@@ -119,16 +154,79 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
     };
   }, [api, sessionId, run]);
 
+  // Spoken answers are re-checked with the accurate model in the background: pick up the new text.
+  useEffect(() => {
+    if (!session) return;
+    api.session(sessionId).then((d) => {
+      const fresh = new Map(d.turns.map((t) => [t.id, t]));
+      setTurns((ts) => ts.map((t) => (t.speaker === "you" && fresh.get(t.id) && fresh.get(t.id)!.text !== t.text && editing?.id !== t.id ? fresh.get(t.id)! : t)));
+    }, () => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shell.version]);
+
+  // -- listening -----------------------------------------------------------------------------
+  const listen = useCallback(() => {
+    speaker.current.cancel();
+    setNote(null);
+    setArmed(false);
+    mic.start();
+  }, [mic]);
+
+  const finish = useCallback(async () => {
+    const r = await mic.stop();
+    if (!r) return;
+    if (!r.text) {
+      setNote(r.error ? `Speech recognition failed: ${r.error}` : "I didn't catch anything. Press Space and try again, or type your answer.");
+      return;
+    }
+    run({ text: r.text, spoken: true, audio_ms: r.audio_ms, lead_ms: r.lead_ms, recording_id: r.id });
+  }, [mic, run]);
+  finishRef.current = finish;
+
+  // Hands-free: once Claude has finished speaking, start listening.
+  const busy = phase === "thinking" || phase === "streaming" || phase === "loading";
+  useEffect(() => {
+    if (!handsFree || !armed || busy || speaking || closed || mic.phase !== "idle" || editing) return;
+    const t = window.setTimeout(listen, LISTEN_DELAY_MS);
+    return () => window.clearTimeout(t);
+  }, [handsFree, armed, busy, speaking, closed, mic.phase, editing, listen]);
+
+  // Space: answer / done / interrupt. Esc: stop listening or speaking.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (typing(e.target) || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.code === "Space" && micWanted) {
+        e.preventDefault();
+        if (mic.phase === "listening") finish();
+        else if (mic.phase === "idle" && !busy) listen();
+        else if (busy && speaking) speaker.current.cancel(); // the reply keeps streaming, silently
+      } else if (e.key === "Escape") {
+        if (mic.phase === "listening") {
+          mic.cancel();
+          setArmed(false);
+        } else speaker.current.cancel();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [micWanted, mic, busy, speaking, finish, listen]);
+
   const send = () => {
     const text = draft.trim();
-    if (!text || phase === "thinking" || phase === "streaming") return;
+    if (!text || busy) return;
+    if (mic.phase !== "idle") mic.cancel();
     setDraft("");
     run({ text });
+  };
+  const control = (kind: string) => {
+    if (mic.phase !== "idle") mic.cancel();
+    run({ kind });
   };
 
   const end = async (report: boolean) => {
     setEnding(true);
     speaker.current.cancel();
+    mic.cancel();
     try {
       await api.endSession(sessionId, report);
       shell.changed();
@@ -151,11 +249,32 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
   };
 
   if (!session) return error ? <ErrorNote error={error} /> : null;
-  const busy = phase === "thinking" || phase === "streaming" || phase === "loading";
   const answered = turns.some((t) => t.speaker === "you" && t.kind === "speech");
   const lastClaude = [...turns].reverse().find((t) => t.speaker === "claude" && t.text);
   const lastFailed = turns.length > 0 && turns[turns.length - 1].speaker === "claude" && !!turns[turns.length - 1].error;
-  const status = phase === "thinking" ? "Claude is thinking…" : phase === "streaming" || speaking ? "Claude is speaking" : phase === "loading" ? "Connecting…" : "Your turn";
+  const listening = mic.phase === "listening" || mic.phase === "starting";
+  const rec = mic.rec;
+  const status =
+    mic.phase === "finishing"
+      ? "Finishing your answer…"
+      : listening
+        ? rec?.speaking
+          ? "Listening"
+          : "Listening… go ahead"
+        : phase === "thinking"
+          ? "Claude is thinking…"
+          : phase === "streaming" || speaking
+            ? "Claude is speaking"
+            : phase === "loading"
+              ? "Connecting…"
+              : "Your turn";
+  const left = rec && rec.has_speech ? Math.ceil((rec.auto_end_ms - rec.silence_ms) / 1000) : null;
+  const modelNote =
+    vinfo?.model_status === "loading"
+      ? "Preparing speech recognition… (the first time, this downloads the model)"
+      : vinfo?.model_status === "error"
+        ? vinfo.model_error
+        : null;
 
   return (
     <div className="qst-call" style={{ ["--sp" as string]: slot(space?.color) }}>
@@ -168,7 +287,7 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
           </p>
         </div>
         <div className="qst-call-state" aria-live="polite">
-          <span className={`qst-pulse ${busy || speaking ? "on" : ""}`} aria-hidden="true" />
+          <span className={`qst-pulse ${busy || speaking || listening ? "on" : ""} ${listening ? "mine" : ""}`} aria-hidden="true" />
           <span>{status}</span>
           <span className="qst-muted num">{clock(now - new Date(session.started_at).getTime())}</span>
         </div>
@@ -210,8 +329,9 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
                   <p>{t.text}</p>
                   {t.error && <p className="qst-error-text">Cut off: {t.error}</p>}
                   {mine && (
-                    <button className="qst-bubble-act qst-link" onClick={() => setEditing({ id: t.id, text: t.text })} title="Correct what was transcribed">
-                      {t.edited ? "edited · " : ""}correct
+                    <button className="qst-bubble-act qst-link" onClick={() => setEditing({ id: t.id, text: t.text })} title="Fix words the speech recognition got wrong">
+                      {t.spoken ? "spoken · " : ""}
+                      {t.edited ? "edited · " : ""}fix
                     </button>
                   )}
                 </>
@@ -224,10 +344,23 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
             {stream ? <p>{stream}</p> : <p className="qst-typing" aria-label="Claude is thinking"><span /><span /><span /></p>}
           </div>
         )}
+        {(listening || mic.phase === "finishing") && (
+          <div className="qst-bubble mine live" aria-live="polite">
+            {rec?.text ? <p>{rec.text}</p> : null}
+            {(rec?.pending ?? 0) > 0 || mic.phase === "finishing" || !rec?.text ? (
+              <p className="qst-typing" aria-label="Transcribing"><span /><span /><span /></p>
+            ) : null}
+          </div>
+        )}
         <div ref={bottom} />
       </div>
 
-      <ErrorNote error={error} onClose={() => setError(null)} />
+      <ErrorNote error={error ?? mic.error} onClose={() => (setError(null), mic.setError(null))} />
+      {note && (
+        <div className="qst-banner">
+          <span>{note}</span>
+        </div>
+      )}
       {lastFailed && !busy && (
         <div className="qst-banner">
           <span>The last reply failed.</span>
@@ -246,29 +379,68 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
       )}
 
       <div className="qst-composer">
+        {micWanted && (
+          <div className="qst-mic-row">
+            <button
+              className={`qst-mic ${listening ? "on" : ""}`}
+              style={{ ["--lvl" as string]: String(rec?.level ?? 0) }}
+              onClick={() => (mic.phase === "listening" ? finish() : mic.phase === "idle" ? listen() : undefined)}
+              disabled={busy || mic.phase === "starting" || mic.phase === "finishing" || closed}
+              aria-label={listening ? "Done answering" : "Answer by speaking"}
+            >
+              {mic.phase === "finishing" ? <Spinner /> : listening ? <StopIcon /> : <MicIcon />}
+            </button>
+            <div className="qst-mic-text">
+              {listening ? (
+                <>
+                  <strong>{rec?.has_speech ? "Press Space when you're done" : "Listening: start whenever you're ready"}</strong>
+                  <span className="qst-muted qst-small">
+                    {left !== null && left <= 10 && !rec?.speaking ? `Ending your turn in ${Math.max(0, left)} s… keep talking to carry on.` : `Or stay quiet for ${settings?.auto_end_seconds ?? 15} s. Esc cancels.`}
+                  </span>
+                </>
+              ) : mic.phase === "finishing" ? (
+                <strong>Finishing your answer…</strong>
+              ) : busy ? (
+                <span className="qst-muted">{speaking ? "Press Space to interrupt and answer" : "Wait for Claude…"}</span>
+              ) : (
+                <>
+                  <strong>Press Space to answer</strong>
+                  <span className="qst-muted qst-small">{handsFree ? "Listening starts by itself after Claude speaks." : "Or click the microphone."}</span>
+                </>
+              )}
+              {modelNote && <span className="qst-muted qst-small">{modelNote}</span>}
+            </div>
+          </div>
+        )}
+        {!micWanted && vinfo && !vinfo.available && (settings?.voice_input ?? true) && <p className="qst-muted qst-small">Voice isn't available: {vinfo.reason} You can type instead.</p>}
         <AutoText
           textRef={input}
-          minRows={2}
+          minRows={micWanted ? 1 : 2}
           value={draft}
-          placeholder={busy ? "Wait for Claude to finish…" : "Type your answer. Enter sends, Shift+Enter for a new line."}
+          placeholder={micWanted ? "…or type your answer (Enter sends)" : busy ? "Wait for Claude to finish…" : "Type your answer. Enter sends, Shift+Enter for a new line."}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               send();
-            } else if (e.key === "Escape") speaker.current.cancel();
+            } else if (e.key === "Escape") {
+              speaker.current.cancel();
+              (e.target as HTMLTextAreaElement).blur();
+            }
           }}
           aria-label="Your answer"
-          autoFocus
+          autoFocus={!micWanted}
         />
         <div className="qst-composer-bar">
-          <button className="qst-primary" onClick={send} disabled={busy || !draft.trim()}>
-            Send
-          </button>
-          <button onClick={() => run({ kind: "hint" })} disabled={busy} title="A nudge without the answer">
+          {draft.trim() && (
+            <button className="qst-primary" onClick={send} disabled={busy}>
+              Send
+            </button>
+          )}
+          <button onClick={() => control("hint")} disabled={busy} title="A nudge without the answer">
             Hint
           </button>
-          <button onClick={() => run({ kind: "skip" })} disabled={busy}>
+          <button onClick={() => control("skip")} disabled={busy}>
             Skip
           </button>
           {lastClaude && speaker.current.available && (
@@ -289,18 +461,35 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
           </label>
           <span className="qst-push" />
           {!closed && answered && (
-            <button className="qst-quiet" onClick={() => run({ kind: "wrap" })} disabled={busy} title="Ask Claude to close the session naturally">
+            <button className="qst-quiet" onClick={() => control("wrap")} disabled={busy} title="Ask Claude to close the session naturally">
               Wrap up
             </button>
           )}
           <button
             onClick={() => (answered ? end(true) : window.confirm("You haven't answered anything yet. End without a report?") && end(false))}
-            disabled={ending || phase === "thinking" || phase === "streaming"}
+            disabled={ending || phase === "thinking" || phase === "streaming" || mic.phase === "finishing"}
           >
             {ending ? <Spinner /> : null} End session
           </button>
         </div>
       </div>
     </div>
+  );
+}
+
+function MicIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" />
+    </svg>
   );
 }

@@ -35,6 +35,7 @@ export function pickVoice(name: string, lang = "en-GB"): SpeechSynthesisVoice | 
 export class Speaker {
   private buf = "";
   private pending = 0;
+  private watchdog = 0;
   enabled = true;
   voice = "";
   rate = 1;
@@ -96,5 +97,24 @@ export class Speaker {
     if (this.pending === 0) this.onStart?.();
     this.pending += 1;
     speechSynthesis.speak(u);
+    this.watch();
+  }
+
+  /** Some engines drop `end` events: if the synthesiser has gone quiet, count the queue as done
+   *  (hands-free listening waits for this, so it must never hang). */
+  private watch(): void {
+    if (this.watchdog) return;
+    let quiet = 0;
+    this.watchdog = window.setInterval(() => {
+      quiet = speechSynthesis.speaking || speechSynthesis.pending ? 0 : quiet + 1;
+      if (this.pending === 0 || quiet >= 3) {
+        window.clearInterval(this.watchdog);
+        this.watchdog = 0;
+        if (this.pending > 0) {
+          this.pending = 0;
+          this.onIdle?.();
+        }
+      }
+    }, 250);
   }
 }

@@ -132,7 +132,7 @@ class Live:
 
     # -- a turn --------------------------------------------------------------------------------
     def turn(self, session: dict[str, Any], *, kind: str = "speech", text: str = "", spoken: bool = False,
-             audio_ms: int | None = None) -> Iterator[dict[str, Any]]:
+             audio_ms: int | None = None, lead_ms: int | None = None) -> Iterator[dict[str, Any]]:
         """Start a turn (raises Busy at once if one is running) and return its events."""
         call, new = self._call(session)
         if not call.lock.acquire(blocking=False):
@@ -141,7 +141,7 @@ class Live:
         try:
             sid = session["id"]
             if kind == "speech":
-                user = self.store.add_turn(sid, "you", text.strip(), spoken=spoken, audio_ms=audio_ms)
+                user = self.store.add_turn(sid, "you", text.strip(), spoken=spoken, audio_ms=audio_ms, lead_ms=lead_ms)
                 message = text.strip()
                 events.put({"type": "user", "turn": user})
             elif kind in ("hint", "skip"):

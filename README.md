@@ -27,8 +27,7 @@ interviewer, peer, tutor or panel, and you get a report at the end.
 
   It also updates the space's memory.
 
-**Status**: step 1 of [PLAN.md](PLAN.md) is done. You type your answers for now; spoken answers are step 2.
-Sending answers to Covr and saving topics to MyHub Notes are later steps.
+**Status**: steps 1 (typed sessions) and 2 (voice) of [PLAN.md](PLAN.md) are done. Sending answers to Covr and saving topics to MyHub Notes are later steps.
 
 ```
 src/questioner/
@@ -86,6 +85,14 @@ folder, with `ANTHROPIC_API_KEY` removed, so it uses your Claude plan and can on
 
 **What goes to Claude**: the space's persona, rubric, focus areas and memory, the resources you tick, what
 you say, and your name if you set one in Settings.
+
+**Speaking your answers**: press **Space** (or click the microphone) to answer, Space again when you're done.
+Your turn also ends after 15 s of silence (Settings), and **Esc** throws the recording away. With hands-free
+on, the microphone opens by itself once Claude stops talking. The microphone is recorded by the backend and
+transcribed on this PC with faster-whisper: audio never leaves the machine and isn't kept. Phrases are
+transcribed while you talk, so the text is ready the moment you finish. Afterwards a more accurate model
+re-checks the answer in the background and quietly corrects the transcript (never over a word you fixed
+yourself), and the report waits for it. Models are downloaded once to `%LOCALAPPDATA%\Questioner\models`.
 
 **Speech**: Claude's replies are read aloud by a voice installed on this PC. Edge's "online" voices sound more
 natural but send the text to Microsoft, so they're only used if you pick one in Settings.

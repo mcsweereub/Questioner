@@ -226,6 +226,8 @@ def delivery_sentence(d: dict[str, Any]) -> str:
     bits = [f"{d['answers']} answers, {d['avg_words']} words on average, longest {d['max_words']} words"]
     if d.get("wpm"):
         bits.append(f"speaking pace about {d['wpm']} words a minute")
+    if d.get("avg_lead_seconds") is not None:
+        bits.append(f"on average {d['avg_lead_seconds']} s of silence before starting to answer")
     if d.get("fillers_per_100"):
         bits.append(f"{d['fillers_per_100']} filler words per 100 words")
     return "; ".join(bits) + "."

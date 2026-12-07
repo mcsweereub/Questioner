@@ -2,19 +2,21 @@ import { useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import { Speaker, isOnline, onVoices, pickVoice } from "../speech";
-import type { Settings, SystemInfo } from "../types";
+import type { Settings, SystemInfo, VoiceInfo } from "../types";
 import { ErrorNote, PageHead } from "../ui";
 
 export function SettingsView({ shell }: { shell: Shell }) {
   const api = useApi();
   const [s, setS] = useState<Settings | null>(shell.status?.settings ?? null);
   const [sys, setSys] = useState<SystemInfo | null>(null);
+  const [vinfo, setVinfo] = useState<VoiceInfo | null>(null);
   const [voiceList, setVoiceList] = useState<SpeechSynthesisVoice[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
     api.system().then(setSys, (e) => setError(String(e.message ?? e)));
+    api.voice().then(setVinfo, () => undefined);
     return onVoices(setVoiceList);
   }, [api]);
 
@@ -96,7 +98,63 @@ export function SettingsView({ shell }: { shell: Shell }) {
       </section>
 
       <section className="qst-card">
-        <h2>Voice</h2>
+        <h2>Speaking your answers</h2>
+        {vinfo && !vinfo.available ? (
+          <p className="qst-danger-text">Voice isn't available: {vinfo.reason}</p>
+        ) : (
+          <>
+            <p className="qst-muted qst-small">
+              Your microphone is recorded by Questioner itself and transcribed on this PC with Whisper: audio never leaves the machine and isn't kept. Only the text goes to Claude.
+            </p>
+            <label className="qst-check">
+              <input type="checkbox" checked={s.voice_input} onChange={(e) => set({ voice_input: e.target.checked })} />
+              Answer by speaking
+            </label>
+            <label className="qst-check">
+              <input type="checkbox" checked={s.hands_free} disabled={!s.voice_input} onChange={(e) => set({ hands_free: e.target.checked })} />
+              Hands-free: start listening as soon as Claude has finished speaking
+            </label>
+            <div className="qst-form-grid qst-mt">
+              <label>
+                Microphone
+                <select value={s.input_device} onChange={(e) => set({ input_device: e.target.value })}>
+                  <option value="">System default{vinfo?.devices.find((d) => d.default) ? ` (${vinfo.devices.find((d) => d.default)!.name})` : ""}</option>
+                  {vinfo?.devices.map((d) => (
+                    <option key={d.index} value={d.name}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Speech recognition during the call
+                <select value={s.stt_model} onChange={(e) => set({ stt_model: e.target.value as Settings["stt_model"] })}>
+                  {vinfo?.models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                End my turn after {s.auto_end_seconds} s of silence
+                <input type="range" min={5} max={60} step={1} value={s.auto_end_seconds} onChange={(e) => set({ auto_end_seconds: Number(e.target.value) })} />
+              </label>
+            </div>
+            <label className="qst-check qst-mt">
+              <input type="checkbox" checked={s.polish} disabled={!s.voice_input || s.stt_model === "small.en"} onChange={(e) => set({ polish: e.target.checked })} />
+              Re-check each spoken answer with the accurate model in the background, so the transcript and report are right
+            </label>
+            <p className="qst-muted qst-small qst-mt">
+              Phrases are transcribed while you talk, so with Fast your words are ready the moment you press Space and Claude starts replying about a second later. Accurate adds about 2 s to every turn. The background re-check gets the accuracy without the wait (it takes a few seconds while Claude is talking). You can fix any word in the transcript yourself. Models are downloaded once to {vinfo?.models_dir ?? "…"}.
+              {vinfo?.model_status === "error" ? ` ${vinfo.model_error}` : ""}
+            </p>
+          </>
+        )}
+      </section>
+
+      <section className="qst-card">
+        <h2>Claude's voice</h2>
         <label className="qst-check">
           <input type="checkbox" checked={s.speak_replies} onChange={(e) => set({ speak_replies: e.target.checked })} />
           Read Claude's replies aloud
