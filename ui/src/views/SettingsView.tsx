@@ -3,7 +3,7 @@ import type { Shell } from "../App";
 import { useApi } from "../api";
 import { Speaker, isOnline, onVoices, pickVoice } from "../speech";
 import type { CovrStatus, Settings, SystemInfo, TtsInfo, VoiceInfo } from "../types";
-import { ErrorNote, PageHead } from "../ui";
+import { AutoText, ErrorNote, PageHead } from "../ui";
 
 export function SettingsView({ shell }: { shell: Shell }) {
   const api = useApi();
@@ -14,12 +14,14 @@ export function SettingsView({ shell }: { shell: Shell }) {
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [covr, setCovr] = useState<CovrStatus | null>(null);
+  const [inf, setInf] = useState<CovrStatus | null>(null);
   const [ttsInfo, setTtsInfo] = useState<TtsInfo | null>(null);
 
   useEffect(() => {
     api.system().then(setSys, (e) => setError(String(e.message ?? e)));
     api.voice().then(setVinfo, () => undefined);
     api.covr().then(setCovr, () => undefined);
+    api.informant().then(setInf, () => undefined);
     api.tts().then(setTtsInfo, () => undefined);
     return onVoices(setVoiceList);
   }, [api]);
@@ -39,6 +41,7 @@ export function SettingsView({ shell }: { shell: Shell }) {
       const r = await api.saveSettings(s);
       setS(r.settings);
       api.covr().then(setCovr, () => undefined);
+      api.informant().then(setInf, () => undefined);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2000);
       shell.changed();
@@ -157,13 +160,39 @@ export function SettingsView({ shell }: { shell: Shell }) {
               </label>
             </div>
             <label className="qst-check qst-mt">
-              <input type="checkbox" checked={s.polish} disabled={!s.voice_input || s.stt_model === "small.en"} onChange={(e) => set({ polish: e.target.checked })} />
-              Re-check each spoken answer with the accurate model in the background, so the transcript and report are right
+              <input type="checkbox" checked={s.polish} disabled={!s.voice_input} onChange={(e) => set({ polish: e.target.checked })} />
+              Re-check each spoken answer with a bigger model in the background, so the transcript and report are right
             </label>
+            {s.polish && (
+              <label className="qst-mt">
+                Re-check with
+                <select value={s.recheck_model} onChange={(e) => set({ recheck_model: e.target.value as Settings["recheck_model"] })}>
+                  {(vinfo?.recheck_models ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <p className="qst-muted qst-small qst-mt">
-              Phrases are transcribed while you talk, so with Fast your words are ready the moment you press Space and Claude starts replying about a second later. Accurate adds about 2 s to every turn. The background re-check gets the accuracy without the wait (it takes a few seconds while Claude is talking). You can fix any word in the transcript yourself. Models are downloaded once to {vinfo?.models_dir ?? "…"}.
+              Phrases are transcribed while you talk, so with Fast your words are ready the moment you press Space. The re-check listens to each whole answer again with a much bigger model while Claude is talking, and the report waits for it. large-v3-turbo copes far better with accents. Models are downloaded once to {vinfo?.models_dir ?? "…"}.
               {vinfo?.model_status === "error" ? ` ${vinfo.model_error}` : ""}
+              {vinfo?.polish_status === "error" && vinfo.polish_error ? ` Re-check: ${vinfo.polish_error}` : ""}
             </p>
+            <label className="qst-mt">
+              My words: names and terms you use that speech recognition gets wrong (one per line or separated by commas)
+              <AutoText minRows={3} value={s.my_words} maxLength={3000} placeholder={"FNZ\nInfoTrack\nProgram.cs, builder.Services\ncaptive dependency"} onChange={(e) => set({ my_words: e.target.value })} />
+            </label>
+            <label className="qst-check qst-mt">
+              <input type="checkbox" checked={s.fix_transcript} onChange={(e) => set({ fix_transcript: e.target.checked })} />
+              Before the report, let Claude fix words that were clearly mis-heard (it never changes your grammar, fillers or what you said; every fix is shown and can be undone)
+            </label>
+            <label className="qst-check qst-mt">
+              <input type="checkbox" checked={s.keep_audio} onChange={(e) => set({ keep_audio: e.target.checked })} />
+              Keep recordings of my answers after the report (on this PC only), to play them back and re-check them later
+            </label>
+            <p className="qst-muted qst-small">Otherwise each answer's recording is kept only until the report is written (at most {14} days), then deleted.</p>
           </>
         )}
       </section>
@@ -240,6 +269,15 @@ export function SettingsView({ shell }: { shell: Shell }) {
       </section>
 
       <section className="qst-card">
+        <h2>Transcripts</h2>
+        <p className="qst-muted qst-small">Every session's transcript is kept in Questioner (Past sessions → a session → Full transcript). "Save as a file" writes a Markdown copy here; files are never overwritten.</p>
+        <label>
+          Folder (empty = Documents\Questioner transcripts)
+          <input value={s.transcript_dir} maxLength={400} onChange={(e) => set({ transcript_dir: e.target.value })} />
+        </label>
+      </section>
+
+      <section className="qst-card">
         <h2>Covr</h2>
         <p className="qst-muted qst-small">
           Covr writes your cover letters. Questioner can start a mock interview from one of its applications, and send the answers you choose to its memory. It only talks to Covr through Covr's own command line.
@@ -249,6 +287,18 @@ export function SettingsView({ shell }: { shell: Shell }) {
           <input value={s.covr_dir} maxLength={400} placeholder={covr?.dir} onChange={(e) => set({ covr_dir: e.target.value })} />
         </label>
         {covr && <p className={`qst-small qst-mt ${covr.available ? "qst-muted" : "qst-danger-text"}`}>{covr.available ? `Found Covr at ${covr.dir}.` : covr.reason}</p>}
+      </section>
+
+      <section className="qst-card">
+        <h2>The Informant</h2>
+        <p className="qst-muted qst-small">
+          The Informant researches UK companies (Companies House, their website, news). When you set up a session, a company it has researched can become material, so Claude can ask about the company. Questioner only uses The Informant's own command line.
+        </p>
+        <label>
+          The Informant's folder (empty = next to Questioner)
+          <input value={s.informant_dir} maxLength={400} placeholder={inf?.dir} onChange={(e) => set({ informant_dir: e.target.value })} />
+        </label>
+        {inf && <p className={`qst-small qst-mt ${inf.available ? "qst-muted" : "qst-danger-text"}`}>{inf.available ? `Found The Informant at ${inf.dir}.` : inf.reason}</p>}
       </section>
 
       <div className="qst-row qst-sticky-save">

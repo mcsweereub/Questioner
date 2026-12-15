@@ -44,7 +44,8 @@ def delivery(turns: list[dict[str, Any]]) -> dict[str, Any]:
         "spoken_answers": len(spoken),
         "wpm": round(spoken_words / spoken_min) if spoken_min > 0.2 else None,
         "avg_lead_seconds": round(sum(leads) / len(leads) / 1000, 1) if leads else None,
-        "per_answer": [{"turn": t["idx"], "words": c, "seconds": round((t.get("audio_ms") or 0) / 1000) or None}
+        "per_answer": [{"turn": t["idx"], "words": c, "seconds": round((t.get("audio_ms") or 0) / 1000) or None,
+                        "lead_seconds": round(t["lead_ms"] / 1000, 1) if t.get("lead_ms") is not None else None}
                        for t, c in zip(ans, counts, strict=True)],
     }
     return out

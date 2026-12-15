@@ -12,8 +12,9 @@ import { ReportView } from "./views/ReportView";
 import { SettingsView } from "./views/SettingsView";
 import { SetupView } from "./views/SetupView";
 import { SpaceView } from "./views/SpaceView";
+import { TranscriptView } from "./views/TranscriptView";
 
-export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr" | "progress";
+export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr" | "progress" | "transcript";
 
 /** Shared across views. `version` bumps whenever data changes (here, or when a background job
  *  finishes, noticed by polling the backend), so every view reloads. */
@@ -29,7 +30,7 @@ export interface Shell {
 }
 
 const POLL_MS = 3000;
-const LINKED = /^(space|setup|session|covr|progress):(\d+)$/;
+const LINKED = /^(space|setup|session|covr|progress|transcript):(\d+)$/;
 const PLAIN: View[] = ["home", "history", "progress", "settings", "new-space"];
 
 export function App({ navigate, initialView }: { navigate?: (appId: string, path: string) => void; initialView?: string }) {
@@ -188,6 +189,7 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
             {view === "space" && id != null && <SpaceView key={id} shell={shell} spaceId={id} />}
             {view === "setup" && id != null && <SetupView key={id} shell={shell} spaceId={id} />}
             {view === "session" && id != null && <SessionView key={id} shell={shell} sessionId={id} />}
+            {view === "transcript" && id != null && <TranscriptView key={id} shell={shell} sessionId={id} />}
             {view === "progress" && <ProgressView key={id ?? "all"} shell={shell} spaceId={id} />}
             {view === "covr" && id != null && <CovrView key={id} shell={shell} sessionId={id} />}
           </>

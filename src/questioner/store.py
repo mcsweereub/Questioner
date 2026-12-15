@@ -13,6 +13,7 @@
   what "Save to Notes" will use.
 - covr_exports: answers sent to Covr's memory (which report item, Covr's fact id), so nothing is
   sent twice. A session's `covr_draft` (JSON) holds Claude's suggested versions for the review screen.
+- session_questions: the user's questions about a finished session and Claude's answers (with quotes).
 - notes_exports: what was saved to MyHub Notes (a topic segment, or the whole session as segment NULL).
 - meta: the revision counter, and `open_session` (a session the CLI asked the UI to open).
 
@@ -97,6 +98,10 @@ CREATE TABLE IF NOT EXISTS turns (
   error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  heard TEXT NOT NULL DEFAULT '',            -- the speech model's text before Claude's fixes ('' = none yet)
+  heard_by TEXT NOT NULL DEFAULT '',         -- the model of the last re-check (large-v3-turbo...)
+  doubts TEXT NOT NULL DEFAULT '[]',         -- JSON: words the speech model was unsure of
+  fixes TEXT NOT NULL DEFAULT '[]',          -- JSON: Claude's fixes [{heard, meant, why}] (fixes.py)
   UNIQUE(session_id, idx)
 );
 CREATE TABLE IF NOT EXISTS segments (
@@ -122,6 +127,16 @@ CREATE TABLE IF NOT EXISTS covr_exports (
   fact_id INTEGER,                           -- Covr's fact id
   sent_at TEXT NOT NULL,
   UNIQUE(session_id, item)
+);
+CREATE TABLE IF NOT EXISTS session_questions (
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL DEFAULT '',
+  quotes TEXT NOT NULL DEFAULT '[]',         -- JSON: [{turn, quote}] (checked against the transcript)
+  model TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS notes_exports (
   id INTEGER PRIMARY KEY,
@@ -158,9 +173,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "covr_dir": "",              # Covr's folder; "" = settings.default_covr_dir()
     "tts_engine": "browser",     # browser (speechSynthesis) | piper (local neural voices, tts.py)
     "piper_voice": "en_GB-alba-medium",
+    "transcript_dir": "",        # where saved transcripts go; "" = settings.default_transcript_dir()
+    "informant_dir": "",         # The Informant's folder; "" = settings.default_informant_dir()
+    "recheck_model": "large-v3-turbo",  # the after-the-answer re-check (voice.RECHECK_MODELS)
+    "keep_audio": False,         # keep answers' recordings after the report (else deleted once it's written)
+    "my_words": "",              # names and jargon the speech model should expect (one per line or commas)
+    "fix_transcript": True,      # Claude fixes clearly mis-heard words before the report (fixes.py)
 }
 
 SPACE_JSON = ("modes", "rubric", "focus_areas")
+TURN_JSON = ("doubts", "fixes")
 SPACE_FIELDS = ("name", "description", "persona", "modes", "default_mode", "rubric", "focus_areas",
                 "context_label", "memory", "turn_model", "report_model", "color", "archived")
 
@@ -189,6 +211,10 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(turns)")}
         if "lead_ms" not in cols:
             self.db.execute("ALTER TABLE turns ADD COLUMN lead_ms INTEGER")
+        for col, decl in (("heard", "TEXT NOT NULL DEFAULT ''"), ("heard_by", "TEXT NOT NULL DEFAULT ''"),
+                          ("doubts", "TEXT NOT NULL DEFAULT '[]'"), ("fixes", "TEXT NOT NULL DEFAULT '[]'")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} {decl}")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
         if "covr_draft" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN covr_draft TEXT NOT NULL DEFAULT ''")
@@ -371,11 +397,21 @@ class Store:
         self.write("DELETE FROM sessions WHERE id = ?", (session_id,))
 
     # -- turns ---------------------------------------------------------------------------------
+    @staticmethod
+    def _turn_row(t: dict[str, Any] | None) -> dict[str, Any] | None:
+        if t:
+            for k in TURN_JSON:
+                try:
+                    t[k] = json.loads(t.get(k) or "[]")
+                except (TypeError, json.JSONDecodeError):
+                    t[k] = []
+        return t
+
     def turns(self, session_id: int) -> list[dict[str, Any]]:
-        return self.all("SELECT * FROM turns WHERE session_id = ? ORDER BY idx", (session_id,))
+        return [self._turn_row(t) for t in self.all("SELECT * FROM turns WHERE session_id = ? ORDER BY idx", (session_id,))]  # type: ignore[misc]
 
     def turn(self, turn_id: int) -> dict[str, Any] | None:
-        return self.one("SELECT * FROM turns WHERE id = ?", (turn_id,))
+        return self._turn_row(self.one("SELECT * FROM turns WHERE id = ?", (turn_id,)))
 
     def add_turn(self, session_id: int, speaker: str, text: str, *, kind: str = "speech", spoken: bool = False,
                  audio_ms: int | None = None, lead_ms: int | None = None, error: str = "") -> dict[str, Any]:
@@ -388,6 +424,7 @@ class Store:
         return self.turn(tid)  # type: ignore[return-value]
 
     def update_turn(self, turn_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        values = {k: (json.dumps(v) if k in TURN_JSON else v) for k, v in values.items()}
         self._update("turns", turn_id, values)
         return self.turn(turn_id)
 
@@ -400,6 +437,21 @@ class Store:
         self.write("INSERT OR REPLACE INTO covr_exports(session_id, item, question, answer, scope, application_id,"
                    " fact_id, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    (session_id, item, question, answer, scope, application_id, fact_id, now()))
+
+    # -- questions about a session --------------------------------------------------------------
+    def questions(self, session_id: int) -> list[dict[str, Any]]:
+        out = self.all("SELECT * FROM session_questions WHERE session_id = ? ORDER BY id", (session_id,))
+        for r in out:
+            r["quotes"] = _loads(r["quotes"], [])
+        return out
+
+    def add_question(self, session_id: int, question: str, answer: str, quotes: list[dict[str, Any]], *,
+                     model: str = "", error: str = "") -> int:
+        return self.write("INSERT INTO session_questions(session_id, question, answer, quotes, model, error, created_at)"
+                          " VALUES (?, ?, ?, ?, ?, ?, ?)", (session_id, question, answer, json.dumps(quotes), model, error, now()))
+
+    def delete_question(self, qid: int) -> None:
+        self.write("DELETE FROM session_questions WHERE id = ?", (qid,))
 
     # -- Notes exports ---------------------------------------------------------------------------
     def notes_exports(self, session_id: int) -> list[dict[str, Any]]:

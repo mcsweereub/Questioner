@@ -2,8 +2,8 @@
 
 Spoken practice conversations with your own Claude Code: mock interviews first, plus any field set up as
 a "space" (development, design, hydroponics, marketing, business, your own). One module of the user's hub
-(see ../TheInformantGUI/CLAUDE.md for the hub design: pywebview + React + FastAPI, hub contract v1; MyHub
-itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (`manifest.json`,
+(see ../TheInformantGUI/CLAUDE.md for the hub design: pywebview + React + FastAPI, hub contract v1; Orpheus,
+formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) and as a hub tab (`manifest.json`,
 `QuestionerModule`). Built from ../Covr's structure. PLAN.md holds the agreed design and build order.
 
 ## Rules
@@ -33,6 +33,11 @@ itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (
   its database. Facts go in with source `practice`; `covr_exports` records each sent report item so nothing
   goes twice. Covr drafts (`prompts.CovrDraft`) use only the user's words: no placeholders, nothing added.
   Tests fake the CLI runner (test_covr.py); smoke runs set COVR_DATA_DIR to a scratch folder, never .covr_data.
+- The Informant only through its `--json` CLI (`informant.py`, kept in step with Covr's informant.py; cwd =
+  its folder, HUB_TOKEN stripped), never imported. Profile files are read only via its `list` index, inside
+  its output folder. `brief()` leaves people out. Lookups (quick depth) run on the `lookup` job lane, one at a
+  time; they write to The Informant's own output/, so smoke runs never start one. Tests fake run/popen
+  (test_informant.py).
 - Notes only through MyHub's inbox (`notes.py`: HUB_NOTES_INBOX, write .tmp then rename to .json; HUB_NOTES_DIR
   read-only for topic titles). `notes_exports` records what went where. Standalone there's no inbox: say so.
 - Piper (`tts.py`): voices download on demand to models_dir()/piper; sessions are built with 4 intra-op
@@ -43,17 +48,31 @@ itself is C:\Code\MyHub). Works standalone (`questioner-gui`) and as a hub tab (
   `uv run questioner install-skill`. `prepare` stores the session and sets meta `open_session`; the UI
   opens it from /api/status and clears it (POST /api/open-session/done). Shared logic is in `actions.py`.
 - Progress (`progress.py`) only reads stored reports and delivery: nothing new is asked of Claude.
+- Transcripts (`transcripts.py`): Markdown files only into the transcripts folder (setting `transcript_dir`,
+  QUESTIONER_TRANSCRIPT_DIR), never overwriting. `/api/open` only opens files inside that folder (explorer
+  /select or os.startfile, never a shell). Search reads stored turns only.
+- Ask about a session: a job on the research lane with the turn model, one at a time per session (409).
+  `prompts.ask_*` fence report, delivery, transcript and earlier questions; `checked_quotes` keeps only quotes
+  found in the transcript and fixes their turn numbers. Stored in `session_questions`.
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
 - Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).
 - Microphone (`voice.py`): MyHub's module browser denies permission requests, so capture must be in the
   backend (sounddevice, WASAPI devices, resampled to 16 kHz + faster-whisper), not getUserMedia. Turn ends
-  on Space/Done or `auto_end_seconds` (15) of silence; Esc cancels. Audio is never stored. Phrases are
+  on Space/Done or `auto_end_seconds` (15) of silence; Esc cancels. Phrases are
   transcribed while the user talks; provisional snapshots only when the worker is idle, and the segmenter
   resets its snapshot state only if the snapshot was accepted (otherwise words get dropped). Live model
-  `base.en` by default; the `Polisher` re-checks each answer with `small.en` and replaces the turn text
-  only if it wasn't edited; the report waits for pending re-checks. Tests (test_voice.py) feed synthetic
-  audio and a fake transcriber: never a real mic or model.
+  `base.en` by default; the `Polisher` re-checks each whole answer (chunks of phrases <= CHUNK_MS, primed
+  with "My words" + session terms) with setting `recheck_model` (large-v3-turbo default) and replaces the turn
+  text only if it wasn't edited (clearing Claude's fixes); the report waits for pending re-checks. Tests
+  (test_voice.py, test_fixes.py) feed synthetic audio and a fake transcriber: never a real mic or model.
+- Recordings (`voice.AudioStore`, data_dir()/audio/<session>/<turn>.wav) never leave the PC. They're deleted
+  when the report is written, after KEEP_DAYS (14) unreported, or with the session, unless `keep_audio`.
+  Only GET /api/turns/{id}/audio serves them.
+- Fixes (`fixes.py`): Claude (turn model) may only swap short mis-heard spans in uncorrected spoken answers;
+  `fixes.check` refuses anything changing fillers or negations, or > 6/8 words. The speech model's text stays
+  in `turns.heard`, each fix in `turns.fixes` (undoable). They run once per re-check before the report
+  (setting `fix_transcript`), or on demand. Delivery stats must keep coming from the user's real words.
 - UI styles stay scoped under `.qst` with `--qst-*` tokens mapped from `--hub-*` (also MyHub's
   `--hub-text`/`--hub-subtext`). Base copied from Covr's styles.css. No global CSS, no router touching the
   URL. Fonts bundled. `--sp` = the current space's palette colour.

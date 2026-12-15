@@ -47,6 +47,9 @@ class FakeTranscriber(voice.Transcriber):
         self.calls.append((len(audio) / SR, prompt))
         return f"phrase {len(self.calls)}."
 
+    def transcribe_words(self, audio, prompt="", *, words=True):
+        return self.transcribe(audio, prompt), (["unsure"] if words else [])
+
 
 class FakeMic:
     def __init__(self, device, on_audio):
@@ -265,9 +268,10 @@ def test_spoken_answer_is_rechecked_before_the_report(store, monkeypatch):
         c.post(f"/api/sessions/{sid}/turn", json={"text": out["text"], "spoken": True, "recording_id": rec["id"]})
         c.post(f"/api/sessions/{sid}/end", json={})  # the report waits for the re-check
         you = [t for t in c.get(f"/api/sessions/{sid}").json()["turns"] if t["speaker"] == "you"][0]
-        assert you["text"] == "accurate 1. accurate 2."
-        assert "accurate 1. accurate 2." in fake.calls[-1]["user"]
-        assert len(polish.calls) == 2
+        # Both phrases are re-checked together, as one chunk.
+        assert you["text"] == "accurate 1." and you["heard_by"] == "large-v3-turbo" and you["doubts"] == ["unsure"]
+        assert "accurate 1." in fake.calls[-1]["user"]
+        assert len(polish.calls) == 1 and 2.5 < polish.calls[0][0] < 4.5
 
 
 def test_recheck_never_overwrites_your_fix(store, monkeypatch):

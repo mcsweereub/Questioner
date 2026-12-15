@@ -15,6 +15,11 @@ Pieces, each testable on its own:
 - `Transcriber`: loads the Whisper model lazily (downloaded once to models_dir()) and transcribes.
 - `Recording`: one answer: a Segmenter, the phrases' transcripts in order, timings.
 - `Voice`: the service the API uses: one recording at a time, the microphone stream, the model.
+- `Polisher`: re-checks each finished answer with a bigger model (large-v3-turbo by default: much better
+  with accents), in chunks of whole phrases up to CHUNK_MS, each primed with your words and what came
+  before. It also reports the words the model was unsure of (for the Claude clean-up in fixes.py).
+- `AudioStore`: each answer's audio as a 16 kHz WAV on this PC, until the report is written (or for good
+  if you choose to keep recordings), so answers can be re-checked again later and played back.
 
 The speaker isn't echo-cancelled, so the UI opens the microphone only when Claude has finished speaking.
 """
@@ -45,9 +50,16 @@ MIN_SPEECH_MS = 240  # shorter bursts are clicks, not words
 AUTO_END_SECONDS = 15
 MODELS = [("base.en", "Fast (base.en, ~145 MB)"), ("small.en", "Accurate (small.en, ~480 MB, ~2 s slower)"),
           ("tiny.en", "Fastest (tiny.en, ~75 MB)")]
-MODEL_NAMES = {m for m, _ in MODELS}
+# The re-check runs after each answer (and while Claude talks), so it can afford a much bigger model.
+RECHECK_MODELS = [("large-v3-turbo", "Best, also with accents (large-v3-turbo, ~1.6 GB)"),
+                  ("medium.en", "Good (medium.en, ~1.5 GB)"),
+                  ("small.en", "Quicker (small.en, ~480 MB)")]
+MODEL_NAMES = {m for m, _ in MODELS} | {m for m, _ in RECHECK_MODELS}
 DEFAULT_MODEL = "base.en"  # live
-POLISH_MODEL = "small.en"  # the after-the-turn re-check
+POLISH_MODEL = "large-v3-turbo"  # the after-the-turn re-check (setting recheck_model)
+CHUNK_MS = 25_000  # the re-check transcribes whole phrases together, up to this long (Whisper's window is 30 s)
+GAP = 0.25  # seconds of silence put between phrases joined for the re-check
+DOUBT_BELOW = 0.45  # a word the model gives less probability than this is "unsure"
 # Whisper's well-known inventions on near-silence.
 HALLUCINATIONS = re.compile(r"^\W*(thank you( for watching)?|thanks for watching|you|bye|\.+)\W*$", re.I)
 
@@ -213,6 +225,7 @@ class Transcriber:
 
     def __init__(self, model: str = DEFAULT_MODEL):
         self.model_name = model if model in MODEL_NAMES else DEFAULT_MODEL
+        self.fallback = DEFAULT_MODEL
         self.model: Any = None
         self.status = "idle"  # idle | loading | ready | error
         self.error = ""
@@ -220,7 +233,7 @@ class Transcriber:
         self.load_lock = threading.Lock()
 
     def set_model(self, name: str) -> None:
-        name = name if name in MODEL_NAMES else DEFAULT_MODEL
+        name = name if name in MODEL_NAMES else self.fallback
         if name != self.model_name:
             with self.load_lock:
                 self.model_name, self.model, self.status, self.error = name, None, "idle", ""
@@ -250,26 +263,47 @@ class Transcriber:
             threading.Thread(target=self.load, daemon=True, name="questioner-whisper").start()
 
     def transcribe(self, audio: np.ndarray, prompt: str = "") -> str:
+        return self.transcribe_words(audio, prompt, words=False)[0]
+
+    def transcribe_words(self, audio: np.ndarray, prompt: str = "", *, words: bool = True) -> tuple[str, list[str]]:
+        """The text, and (with words=True) the words the model was unsure of, in order."""
         if not self.load():
             raise RuntimeError(self.error)
         with self.lock:
             segments, _ = self.model.transcribe(
-                audio, language="en", beam_size=5 if self.model_name == "small.en" else 1,
+                audio, language="en", beam_size=1 if self.model_name in ("base.en", "tiny.en") else 5,
                 initial_prompt=prompt or None, condition_on_previous_text=False, vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 500})
-            out = []
+                vad_parameters={"min_silence_duration_ms": 500}, word_timestamps=words)
+            out: list[str] = []
+            doubts: list[str] = []
             for s in segments:
                 text = s.text.strip()
                 if not text or (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0) or HALLUCINATIONS.match(text):
                     continue
                 out.append(text)
-        return " ".join(out).strip()
+                for w in (s.words or []) if words else []:
+                    word = w.word.strip(" .,!?;:\"'")
+                    if word and w.probability < DOUBT_BELOW:
+                        doubts.append(word)
+        return " ".join(out).strip(), doubts
 
 
-def vocabulary(setup: str, *texts: str, limit: int = 60) -> str:
-    """Words worth priming Whisper with: technical and proper-noun-like tokens (FastAPI, SQLite, Monzo...)
-    so it spells them the way you mean. Names in your setup count from their first mention; in resources
-    a plain capitalised word needs two (sentence starts are capitalised too)."""
+def own_words(text: str, limit: int = 40) -> list[str]:
+    """Your words list (Settings → My words): one per line or comma-separated, in your order."""
+    out: list[str] = []
+    for w in re.split(r"[,\n;]+", text or ""):
+        w = " ".join(w.split())[:60]
+        if w and w.lower() not in (x.lower() for x in out):
+            out.append(w)
+    return out[:limit]
+
+
+def vocabulary(setup: str, *texts: str, limit: int = 60, own: str = "") -> str:
+    """Words worth priming Whisper with: your own words first (names, jargon it mishears), then technical
+    and proper-noun-like tokens (FastAPI, SQLite, Monzo...) so it spells them the way you mean. Names in your
+    setup count from their first mention; in resources a plain capitalised word needs two (sentence starts
+    are capitalised too)."""
+    mine = own_words(own)
     seen: dict[str, int] = {}
     for weight, t in [(2, setup), *((1, x) for x in texts)]:
         for w in re.findall(r"[A-Za-z][A-Za-z0-9+#.\-]*[A-Za-z0-9+#]", t or ""):
@@ -277,8 +311,9 @@ def vocabulary(setup: str, *texts: str, limit: int = 60) -> str:
             proper = w[0].isupper() and w[1:].islower() and len(w) > 3
             if techy or proper:
                 seen[w] = seen.get(w, 0) + (3 if techy else weight)
-    words = [w for w, n in sorted(seen.items(), key=lambda kv: -kv[1]) if n >= 2]
-    return ", ".join(words[:limit])
+    lower = {m.lower() for m in mine}
+    words = [w for w, n in sorted(seen.items(), key=lambda kv: -kv[1]) if n >= 2 and w.lower() not in lower]
+    return ", ".join((mine + words)[:max(limit, len(mine))])
 
 
 # -- one answer -------------------------------------------------------------------------------
@@ -394,21 +429,66 @@ class Recording:
 
 
 # -- the after-the-turn re-check --------------------------------------------------------------
+@dataclass
+class Heard:
+    """What the re-check heard: the text, the words it was unsure of, and which model heard it."""
+    text: str
+    doubts: list[str]
+    model: str
+
+
+def chunks(phrases: list[np.ndarray], limit_ms: int = CHUNK_MS) -> list[np.ndarray]:
+    """Whole phrases joined (with a short gap) into pieces up to limit_ms, so the model hears sentences in
+    context rather than one pause-to-pause fragment at a time. A phrase is never split."""
+    gap = np.zeros(int(SAMPLE_RATE * GAP), dtype=np.float32)
+    out: list[np.ndarray] = []
+    cur: list[np.ndarray] = []
+    size = 0
+    for p in phrases:
+        if cur and (size + len(p)) * 1000 / SAMPLE_RATE > limit_ms:
+            out.append(np.concatenate(cur))
+            cur, size = [], 0
+        if cur:
+            cur.append(gap)
+            size += len(gap)
+        cur.append(p.astype(np.float32, copy=False))
+        size += len(p)
+    if cur:
+        out.append(np.concatenate(cur))
+    return out
+
+
+def hear(transcriber: Transcriber, phrases: list[np.ndarray], vocab: str) -> Heard | None:
+    """Re-transcribe one answer's phrases in chunks, each primed with the glossary and what came before."""
+    said: list[str] = []
+    doubts: list[str] = []
+    for audio in chunks(phrases):
+        prompt = (f"Glossary: {vocab}. " if vocab else "") + " ".join(said)[-300:]
+        text, unsure = transcriber.transcribe_words(audio, prompt)
+        if text:
+            said.append(text)
+            doubts += unsure
+    if not said:
+        return None
+    return Heard(" ".join(said), doubts[:80], transcriber.model_name)
+
+
 class Polisher:
     """Re-transcribes finished answers with the accurate model, one at a time, in the background.
 
-    `submit(session_id, phrases, vocab, on_done)`: on_done(text) gets the new transcript (not called
+    `submit(session_id, phrases, vocab, on_done)`: on_done(Heard) gets the new transcript (not called
     if it comes out empty). `wait(session_id)` blocks until that session's re-checks are done (the
     report calls it, so it reads the accurate text)."""
 
     def __init__(self, transcriber: Transcriber | None = None):
         self.transcriber = transcriber or Transcriber(POLISH_MODEL)
-        self.jobs: queue.Queue[tuple[int, list[np.ndarray], str, Callable[[str], None]]] = queue.Queue()
+        self.transcriber.fallback = POLISH_MODEL
+        self.jobs: queue.Queue[tuple[int, list[np.ndarray], str, Callable[[Heard], None]]] = queue.Queue()
         self.pending: dict[int, int] = {}
         self.cond = threading.Condition()
         self.thread: threading.Thread | None = None
 
-    def submit(self, session_id: int, phrases: list[np.ndarray], vocab: str, on_done: Callable[[str], None]) -> None:
+    def submit(self, session_id: int, phrases: list[np.ndarray], vocab: str, on_done: Callable[[Heard], None]) -> None:
         if not phrases:
             return
         with self.cond:
@@ -422,14 +502,9 @@ class Polisher:
         while True:
             sid, phrases, vocab, on_done = self.jobs.get()
             try:
-                said: list[str] = []
-                for audio in phrases:
-                    prompt = (f"Glossary: {vocab}. " if vocab else "") + " ".join(said)[-400:]
-                    text = self.transcriber.transcribe(audio, prompt)
-                    if text:
-                        said.append(text)
-                if said:
-                    on_done(" ".join(said))
+                heard = hear(self.transcriber, phrases, vocab)
+                if heard:
+                    on_done(heard)
             except Exception:  # noqa: BLE001 - the live transcript stands
                 pass
             finally:
@@ -440,9 +515,97 @@ class Polisher:
     def busy(self, session_id: int) -> bool:
         return self.pending.get(session_id, 0) > 0
 
-    def wait(self, session_id: int, timeout: float = 120.0) -> bool:
+    def wait(self, session_id: int, timeout: float = 600.0) -> bool:
         with self.cond:
             return self.cond.wait_for(lambda: self.pending.get(session_id, 0) == 0, timeout)
+
+
+# -- keeping answers' audio (on this PC only) -------------------------------------------------
+class AudioStore:
+    """One WAV (16 kHz mono, 16-bit) per spoken answer: <folder>/<session id>/<turn id>.wav. The phrases
+    are stored joined with a short gap (the long silences between them aren't kept)."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+
+    def path(self, session_id: int, turn_id: int) -> Path:
+        return self.folder / str(int(session_id)) / f"{int(turn_id)}.wav"
+
+    def save(self, session_id: int, turn_id: int, phrases: list[np.ndarray]) -> Path | None:
+        import wave
+
+        if not phrases:
+            return None
+        gap = np.zeros(int(SAMPLE_RATE * GAP), dtype=np.float32)
+        parts: list[np.ndarray] = []
+        for p in phrases:
+            parts += [p.astype(np.float32, copy=False), gap]
+        audio = np.clip(np.concatenate(parts[:-1]), -1.0, 1.0)
+        path = self.path(session_id, turn_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes((audio * 32767).astype("<i2").tobytes())
+        os.replace(tmp, path)
+        return path
+
+    def load(self, session_id: int, turn_id: int) -> list[np.ndarray] | None:
+        """The stored answer, split back into its phrases at the gaps (so a re-check chunks it the same way)."""
+        import wave
+
+        path = self.path(session_id, turn_id)
+        if not path.is_file():
+            return None
+        with wave.open(str(path), "rb") as w:
+            audio = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32767
+        return split_at_gaps(audio)
+
+    def has(self, session_id: int, turn_id: int) -> bool:
+        return self.path(session_id, turn_id).is_file()
+
+    def turn_ids(self, session_id: int) -> set[int]:
+        d = self.folder / str(int(session_id))
+        return {int(p.stem) for p in d.glob("*.wav") if p.stem.isdigit()} if d.is_dir() else set()
+
+    def bytes(self, session_id: int, turn_id: int) -> bytes | None:
+        path = self.path(session_id, turn_id)
+        return path.read_bytes() if path.is_file() else None
+
+    def delete_session(self, session_id: int) -> None:
+        import shutil
+
+        d = self.folder / str(int(session_id))
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+    def sessions(self) -> list[int]:
+        return [int(p.name) for p in self.folder.iterdir() if p.is_dir() and p.name.isdigit()] if self.folder.is_dir() else []
+
+
+def split_at_gaps(audio: np.ndarray) -> list[np.ndarray]:
+    """Undo AudioStore.save's joining: cut at runs of exact silence at least GAP long."""
+    n = int(SAMPLE_RATE * GAP)
+    zero = audio == 0
+    out: list[np.ndarray] = []
+    start = i = 0
+    while i < len(audio):
+        if zero[i]:
+            j = i
+            while j < len(audio) and zero[j]:
+                j += 1
+            if j - i >= n:
+                if i > start:
+                    out.append(audio[start:i])
+                start = j
+            i = j
+        else:
+            i += 1
+    if start < len(audio):
+        out.append(audio[start:])
+    return [p for p in out if len(p)]
 
 
 # -- the microphone ---------------------------------------------------------------------------
@@ -604,10 +767,13 @@ class Voice:
             del self.finished[old]
         return out
 
-    def polish(self, rec_id: str, on_done: Callable[[str], None]) -> bool:
+    def take(self, rec_id: str) -> Recording | None:
+        """A finished answer (once): its phrases' audio and glossary, to store and re-check."""
+        return self.finished.pop(rec_id, None)
+
+    def polish(self, rec: Recording, on_done: Callable[[Heard], None]) -> bool:
         """Re-check a finished answer with the accurate model (skipped when it already used it)."""
-        rec = self.finished.pop(rec_id, None)
-        if rec is None or rec.transcriber.model_name == self.polisher.transcriber.model_name:
+        if rec.transcriber.model_name == self.polisher.transcriber.model_name:
             return False
         self.polisher.submit(rec.session_id, rec.audio, rec.vocab, on_done)
         return True

@@ -23,5 +23,19 @@ def default_covr_dir() -> Path:
     return Path(os.environ.get("QUESTIONER_COVR_DIR") or REPO_ROOT.parent / "Covr")
 
 
+def default_informant_dir() -> Path:
+    """The Informant's checkout (company research; reached only through its CLI): a sibling folder by default."""
+    return Path(os.environ.get("QUESTIONER_INFORMANT_DIR") or REPO_ROOT.parent / "TheInformant")
+
+
+def default_transcript_dir() -> Path:
+    """Where saved transcripts go unless the user picks a folder: Documents\\Questioner transcripts."""
+    env = os.environ.get("QUESTIONER_TRANSCRIPT_DIR")
+    if env:
+        return Path(env)
+    docs = Path.home() / "Documents"
+    return (docs if docs.is_dir() else Path.home()) / "Questioner transcripts"
+
+
 def default_static_dir() -> Path:
     return Path(os.environ.get("QUESTIONER_GUI_STATIC") or REPO_ROOT / "ui" / "dist")

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import type { Delivery as DeliveryStats, Job, ReportItem, SessionDetail, Turn } from "../types";
+import { focusTurn } from "../focus";
+import { AskPanel } from "./AskPanel";
 import { NotesPanel } from "./NotesPanel";
 import { ErrorNote, JobPanel, MODE_NAMES, PageHead, Score, Spinner, dateTime, slot } from "../ui";
 
@@ -201,12 +203,28 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
         </>
       )}
 
+      <AskPanel
+        sessionId={sessionId}
+        questions={d.questions}
+        jobs={d.jobs}
+        onChange={() => (load(), shell.changed())}
+        onQuote={(turn) => {
+          focusTurn(turn);
+          shell.go("transcript", sessionId);
+        }}
+      />
+
       <section className="qst-card">
         <div className="qst-row qst-label-row">
           <h2>Transcript</h2>
-          <button className="qst-link" onClick={() => setShowTranscript(!showTranscript)}>
-            {showTranscript ? "Hide" : `Show (${turns.length} turns)`}
-          </button>
+          <span className="qst-row">
+            <button className="qst-link" onClick={() => setShowTranscript(!showTranscript)}>
+              {showTranscript ? "Hide" : `Show here (${turns.length} turns)`}
+            </button>
+            <button className="qst-small" onClick={() => shell.go("transcript", sessionId)}>
+              Full transcript
+            </button>
+          </span>
         </div>
         {showTranscript && <Transcript turns={turns} />}
       </section>

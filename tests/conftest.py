@@ -60,6 +60,7 @@ class FakeClaude:
     def __init__(self):
         self.calls: list[dict[str, Any]] = []
         self.fail: str | None = None
+        self.fixes: list[prompts.Fix] = []  # what the transcript check "finds" (none by default)
 
     def __call__(self, system, user, schema, *, model, feature="report"):
         self.calls.append({"system": system, "user": user, "schema": schema, "model": model, "feature": feature})
@@ -87,6 +88,13 @@ class FakeClaude:
                                      answer="I built a habit tracker with FastAPI and React.",
                                      changes="You could add how many people use it."),
                 prompts.MemoryAnswer(item=9, question="Not a real item", answer="Dropped.", changes="")])
+        elif schema is prompts.SessionAnswer:
+            value = prompts.SessionAnswer(answer="You were specific: you named the tools.", quotes=[
+                prompts.Quote(turn=2, quote="habit tracker with FastAPI"),
+                prompts.Quote(turn=9, quote="and pytest"),                 # wrong turn: fixed to T2
+                prompts.Quote(turn=2, quote="I led a team of twenty")])    # never said: dropped
+        elif schema is prompts.TranscriptFixes:
+            value = prompts.TranscriptFixes(fixes=list(self.fixes))
         else:
             raise AssertionError(f"unexpected schema {schema}")
         return Result(value, model, None, 1.0)

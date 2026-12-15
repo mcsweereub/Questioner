@@ -411,3 +411,43 @@
 .qst-notes-panel { border-top: 1px solid var(--qst-line); padding-top: 12px; }
 .qst-note-row { gap: 8px; padding: 4px 0; }
 .qst .qst-note-topic { width: 220px; }
+
+/* Transcripts and "ask about this session" */
+.qst-transcript-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); gap: 16px; align-items: start; }
+@media (max-width: 980px) { .qst-transcript-layout { grid-template-columns: 1fr; } }
+.qst-transcript-side { position: sticky; top: 12px; }
+.qst-transcript-full { display: grid; gap: 10px; margin-bottom: 24px; }
+.qst-tturn { padding: 10px 14px; border-radius: var(--qst-radius); background: var(--qst-surface); border: 1px solid var(--qst-line); border-left: 3px solid var(--sp, var(--qst-accent)); transition: box-shadow .3s; scroll-margin: 80px; }
+.qst-tturn.mine { border-left-color: var(--qst-muted); margin-left: 24px; }
+.qst-tturn.flash { box-shadow: 0 0 0 3px color-mix(in srgb, var(--qst-accent) 45%, transparent); }
+.qst-tturn p { margin: 4px 0 0; line-height: 1.55; white-space: pre-line; }
+.qst-tturn-head { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+.qst mark.qst-hit { background: color-mix(in srgb, var(--qst-warning) 35%, transparent); color: inherit; border-radius: 3px; }
+.qst-transcript-tools input[type="search"] { min-width: 200px; }
+.qst-ask-list { display: grid; gap: 12px; max-height: 60vh; overflow: auto; }
+.qst-ask-item { border-top: 1px solid var(--qst-line); padding-top: 10px; }
+.qst-ask-q { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.qst-ask-a { margin: 6px 0; line-height: 1.55; }
+.qst-ask-quotes { list-style: none; padding: 0; margin: 4px 0 0; display: grid; gap: 4px; font-size: 13px; }
+.qst-ask-quotes button { text-align: left; color: var(--qst-muted); }
+.qst-ask-quotes button:hover { color: var(--qst-fg); }
+.qst-turn-ref { display: inline-block; font-size: 11px; font-weight: 600; padding: 0 5px; border-radius: 4px; background: var(--qst-subtle); border: 1px solid var(--qst-line); margin-right: 4px; color: var(--qst-fg); }
+.qst-ask-input { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+.qst-ask .qst-chip { text-align: left; }
+.qst-hit-list { display: grid; gap: 4px; margin-top: 6px; }
+.qst-hit-row { text-align: left; font-size: 13px; color: var(--qst-muted); }
+.qst-hit-row:hover { color: var(--qst-fg); }
+.qst-banner-good { --tone: var(--qst-positive); }
+
+/* Company research (The Informant) on the setup screen */
+.qst .qst-company-list { margin-top: 8px; }
+.qst .qst-company-list li { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--qst-line); }
+.qst .qst-company > input { width: 100%; box-sizing: border-box; }
+.qst .qst-company-list li:last-child { border-bottom: 0; }
+.qst .qst-company-list li > span > .qst-small { display: block; }
+.qst .qst-good-text { color: var(--qst-positive); font-weight: 600; }
+
+/* Fixed (mis-heard) words in a transcript */
+.qst .qst-fixed { text-decoration: underline dotted var(--sp, var(--qst-accent)); text-underline-offset: 3px; text-decoration-thickness: 2px; cursor: help; }
+.qst .qst-fix-list { list-style: none; margin: 6px 0 0; padding: 6px 0 0; border-top: 1px dashed var(--qst-line); display: grid; gap: 2px; }
+.qst .qst-fix-list .qst-link { margin-left: 8px; }

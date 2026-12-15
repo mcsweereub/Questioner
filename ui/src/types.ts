@@ -17,6 +17,12 @@ export interface Settings {
   covr_dir: string;
   tts_engine: "browser" | "piper";
   piper_voice: string;
+  transcript_dir: string;
+  informant_dir: string;
+  recheck_model: "large-v3-turbo" | "medium.en" | "small.en";
+  keep_audio: boolean;
+  my_words: string;
+  fix_transcript: boolean;
 }
 
 export interface VoiceInfo {
@@ -30,6 +36,8 @@ export interface VoiceInfo {
   models_dir: string;
   polish_model: string;
   polish_status: string;
+  polish_error?: string;
+  recheck_models?: { id: string; label: string }[];
 }
 
 export interface RecordingState {
@@ -243,6 +251,21 @@ export interface CovrExport {
   sent_at: string;
 }
 
+export interface SessionQuestion {
+  id: number;
+  question: string;
+  answer: string;
+  quotes: { turn: number; quote: string }[];
+  model: string;
+  error: string;
+  created_at: string;
+}
+
+export interface TranscriptHit extends SessionRow {
+  matches: { idx: number; speaker: "claude" | "you"; snippet: string }[];
+  match_count: number;
+}
+
 export interface NotesExport {
   id: number;
   segment_idx: number | null;
@@ -292,6 +315,32 @@ export interface Progress {
   latest: { id: number; title: string; started_at: string; improvements: string[]; next_steps: string[] } | null;
 }
 
+/** A company The Informant has researched (its index). */
+export interface InformantCompany {
+  company_number: string;
+  name: string | null;
+  title: string | null;
+  status: string | null;
+  website: string | null;
+  description: string | null;
+  sectors: string[] | null;
+  generated_at: string | null;
+}
+
+/** A Companies House match (to research a company that isn't saved yet). */
+export interface InformantHit {
+  company_number: string;
+  title: string;
+  status?: string | null;
+  date_of_creation?: string | null;
+  address?: string | null;
+}
+
+export interface CompanyAdded {
+  resource: Resource;
+  company: { name: string; company_number: string };
+}
+
 export interface CovrStatus {
   available: boolean;
   reason: string;
@@ -320,6 +369,18 @@ export interface Turn {
   edited: number;
   error: string;
   created_at: string;
+  /** The speech model's own text before Claude's fixes ("" = not checked since the last re-check). */
+  heard?: string;
+  heard_by?: string;
+  doubts?: string[];
+  fixes?: TurnFix[];
+}
+
+/** A word Claude found mis-heard: what the speech model wrote and what you said. */
+export interface TurnFix {
+  heard: string;
+  meant: string;
+  why: string;
 }
 
 export interface Segment {
@@ -339,6 +400,9 @@ export interface SessionDetail {
   segments: Segment[];
   covr_exports: CovrExport[];
   notes_exports: NotesExport[];
+  questions: SessionQuestion[];
+  /** Turn ids whose recording is kept (on this PC). */
+  audio_turns?: number[];
   busy: boolean;
   jobs: Job[];
   space: Space | null;

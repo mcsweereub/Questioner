@@ -134,3 +134,14 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
 6. ✅ **Notes, voices, skill** (2026-12-07): Save to Notes through MyHub's inbox (per topic or whole session);
    Piper voices (local, ~0.3 s a sentence, Web Audio playback, browser fallback); the `questioner` CLI and
    Claude Code skill (`install-skill`), with `prepare` handing the session to the open app.
+7. ✅ **Transcripts and asking** (2026-12-09): transcript page (timings, find, save as Markdown to a
+   transcripts folder, copy), search over every transcript from Past sessions, "Ask about this session"
+   (Claude answers from transcript, report and delivery; quotes checked against the transcript; kept in
+   `session_questions`); CLI `transcript` and `search` for the skill.
+8. ✅ **Company research** (2026-12-09): The Informant's saved profiles (or a new quick lookup, as a job on
+   its own lane) become a "Company research (The Informant)" resource; CLI `companies` and
+   `prepare --company` for the skill.
+9. ✅ **Accurate transcripts** (2026-12-09): the re-check uses large-v3-turbo (setting; medium.en / small.en)
+   on whole answers in chunks of phrases, with word confidence; "My words" primes recognition; each answer's
+   audio is kept on this PC until the report (or for good, opt-in) for re-checks and playback; Claude fixes
+   clearly mis-heard words before the report (checked: short spans, fillers and negations unchanged, undoable).

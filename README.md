@@ -34,9 +34,26 @@ placeholders; words that aren't in what you said are highlighted), and your vers
 "every application" or one application and send them. They arrive in Covr's Memory as facts from a
 practice interview, and each answer is sent only once. Questioner only uses Covr's `covr --json` command line.
 
+**Company research from The Informant** (on the setup screen): pick a company The Informant has already
+researched and its profile (what they do, products, history, recent news; never people) becomes a
+"Company research (The Informant)" resource, so the interviewer can ask about the company. If it isn't
+there, find it on Companies House and research it from Questioner (a few minutes; the profile is saved in
+The Informant too). Questioner only uses The Informant's `informant --json` command line (Settings → The
+Informant sets its folder).
+
 **Progress** (sidebar): per space, your overall score, each rubric criterion and your measured delivery
 (words per answer, pace, filler words, thinking time) across sessions, with a table view and the advice
 from your latest report. Past sessions can be filtered by space and mode, or searched.
+
+**Transcripts** (Full transcript, on a report): every turn with its time from the start, word count,
+answer length and thinking time, plus find-in-transcript. "Save as a file" writes a Markdown copy to your
+transcripts folder (Settings → Transcripts, default Documents\Questioner transcripts; it never overwrites),
+and "Copy text" copies it. Past sessions searches the words of every transcript and jumps to the turn.
+
+**Ask about this session** (on the report and the transcript): ask anything about how you did, for example
+"did I actually answer why Monzo?". Claude reads the transcript, report and measured delivery and quotes your
+words. Each quote is checked against the transcript (wrong turn numbers are fixed, invented quotes are
+dropped) and jumps to its turn. Questions and answers are kept with the session.
 
 **Save to Notes** (on a report, inside MyHub): each topic of the session, or the whole session, is added
 as a section to a MyHub note you name (existing topic notes are suggested). It goes through MyHub's
@@ -48,10 +65,10 @@ each, downloaded once). A sentence takes about 0.3 s. If Piper can't speak, the 
 **From Claude Code**: `uv run questioner install-skill` (once) teaches Claude Code to set up sessions,
 for example "practise an interview for the Monzo job" or "quiz me on hydroponics nutrients". It can also
 answer "how are my interviews going?". It uses the `questioner` CLI (JSON output: `spaces`, `sessions`,
-`report`, `progress`, `covr-applications`, `prepare`), and the open Questioner window switches to the
+`report`, `progress`, `transcript`, `search`, `covr-applications`, `companies`, `prepare --company`), and the open Questioner window switches to the
 session it prepared.
 
-**Status**: all six steps of [PLAN.md](PLAN.md) are done.
+**Status**: all seven steps of [PLAN.md](PLAN.md) are done.
 
 ```
 src/questioner/
@@ -62,16 +79,19 @@ src/questioner/
   report.py      the report job: delivery stats + Claude's feedback, topics, updated space memory
   delivery.py    measured delivery: answer lengths, filler words, pace
   store.py       SQLite: spaces, resources, sessions, turns, segments (topics), Covr exports, settings
-  voice.py       microphone (backend) + local Whisper: phrases while you talk, background re-check
+  voice.py       microphone (backend) + local Whisper: phrases while you talk, background re-check, recordings
+  fixes.py       Claude's checked fixes for mis-heard words (never fillers, negations or long spans)
   covr.py        Covr's `covr --json` CLI: applications, one application, add practice facts
+  informant.py   The Informant's `informant --json` CLI: saved companies, search, lookup; brief() for a resource
   actions.py     start a session / import a Covr application (shared by the API and the CLI)
   progress.py    scores, rubric and delivery over time;  notes.py  Save to Notes (MyHub inbox)
+  transcripts.py transcript Markdown, safe file names, save (never overwrites), search over turns
   tts.py         Piper voices (download, load, one sentence -> WAV)
   cli.py         `questioner ... --json` for Claude Code;  skill.md  the skill install-skill writes
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
   api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
-ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Progress, Space, New space, History, Settings;
+ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
 manifest.json    hub contract v1
 ```
@@ -119,10 +139,19 @@ you say, and your name if you set one in Settings.
 **Speaking your answers**: press **Space** (or click the microphone) to answer, Space again when you're done.
 Your turn also ends after 15 s of silence (Settings), and **Esc** throws the recording away. With hands-free
 on, the microphone opens by itself once Claude stops talking. The microphone is recorded by the backend and
-transcribed on this PC with faster-whisper: audio never leaves the machine and isn't kept. Phrases are
-transcribed while you talk, so the text is ready the moment you finish. Afterwards a more accurate model
-re-checks the answer in the background and quietly corrects the transcript (never over a word you fixed
-yourself), and the report waits for it. Models are downloaded once to `%LOCALAPPDATA%\Questioner\models`.
+transcribed on this PC with faster-whisper: audio never leaves the machine. Phrases are transcribed while you
+talk, so the text is ready the moment you finish. Afterwards a much bigger model (large-v3-turbo by default:
+far better with accents) listens to the whole answer again in the background and corrects the transcript
+(never over a word you fixed yourself), and the report waits for it. Models are downloaded once to
+`%LOCALAPPDATA%\Questioner\models`.
+
+**Getting your words right**: Settings → **My words** lists names and terms you use (your employer, the
+tools you work with); speech recognition is told to expect them. Before the report, Claude fixes words that
+were clearly mis-heard ("pick H1" → "pick each one"), never your grammar, fillers or what you said: fixed
+words are underlined in the transcript, show what was heard, and can be undone or added to My words. Each
+answer's recording is kept on this PC until the report is written (at most 14 days), so it can be listened
+to again with a different model or your updated words ("Listen to my answers again" on the transcript);
+turn on **Keep recordings** to keep them and play your answers back.
 
 **Speech**: Claude's replies are read aloud by a voice installed on this PC. Edge's "online" voices sound more
 natural but send the text to Microsoft, so they're only used if you pick one in Settings.
@@ -133,7 +162,7 @@ This works the same way as Covr and the other modules (`hubcontract.py` is a ver
 - Loopback only, with `/health` open and the token required on everything else (`X-Hub-Token` header only).
 - CORS and framing are allowed only from `HUB_ORIGIN`. Security headers are sent, and `/docs` only appears
   with `--dev`.
-- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>`, `progress`, `progress:<space id>` or
+- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>`, `progress`, `progress:<space id>`, `transcript:<session id>` or
   `session:<id>`.
 - The desktop app uses port 47621 (`QUESTIONER_GUI_PORT`). Data lives in `.questioner_data/`
   (`QUESTIONER_DATA_DIR`).

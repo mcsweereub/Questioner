@@ -3,6 +3,7 @@ import type { Shell } from "../App";
 import { useApi } from "../api";
 import type { CovrApplication, ModeKey, Resource, SessionRow, Space } from "../types";
 import { AutoText, ErrorNote, FileButton, PageHead, Spinner, slot } from "../ui";
+import { CompanyPanel } from "./CompanyPanel";
 import { SessionList } from "./HistoryView";
 
 const DIFFICULTY: { key: "gentle" | "realistic" | "tough"; label: string }[] = [
@@ -41,6 +42,7 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
   const [covrApps, setCovrApps] = useState<CovrApplication[] | null>(null);
   const [covrApp, setCovrApp] = useState<{ id: number; label: string } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [company, setCompany] = useState("");
 
   useEffect(() => {
     api.covr().then((s) => {
@@ -106,6 +108,7 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
       setChosen((c) => [...c.filter((x) => !r.resources.some((n) => n.id === x)), ...r.resources.map((n) => n.id)]);
       setContext(r.context);
       setCovrApp(r.application);
+      setCompany(covrApps?.find((a) => a.id === appId)?.company ?? "");
     } catch (e) {
       setError(String((e as Error).message ?? e));
     } finally {
@@ -236,6 +239,15 @@ export function SetupView({ shell, spaceId }: { shell: Shell; spaceId: number })
               {covrApp && <p className="qst-small qst-mt">Ready: {covrApp.label}. Answers you send to Covr afterwards default to this application.</p>}
             </section>
           )}
+          <CompanyPanel
+            spaceId={space.id}
+            prominent={mode === "interview"}
+            suggest={company}
+            onAdded={(res) => {
+              setResources((rs) => [...rs.filter((x) => x.id !== res.id), res]);
+              setChosen((c) => (c.includes(res.id) ? c : [...c, res.id]));
+            }}
+          />
           <section className="qst-card">
             <h2>Resources</h2>
             <p className="qst-muted qst-small">What Claude can draw on in this session: a job advert, your CV, notes, a brief.</p>

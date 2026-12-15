@@ -1,6 +1,7 @@
 """Background jobs: reports and other Claude calls that take tens of seconds.
 
-Two lanes, each with one worker thread, so a slow report never holds up quick calls (drafting a space).
+Three lanes, each with one worker thread, so a slow report never holds up quick calls (drafting a space)
+and a company research run (minutes, The Informant) holds up neither.
 Jobs live in memory only (a restart forgets them; their results are already in the database). The
 UI polls GET /api/jobs/<id>.
 """
@@ -15,7 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-LANES = ("write", "research")  # write = reports; research = quick helpers
+LANES = ("write", "research", "lookup")  # write = reports; research = quick helpers; lookup = The Informant
 MAX_PENDING = 10
 KEEP = 50
 

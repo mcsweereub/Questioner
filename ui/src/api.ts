@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Catalogue, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
+import type { Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -85,6 +85,7 @@ export function createApi(base: string, token?: string) {
     status: () => get<Status>("/api/status"),
     system: () => get<SystemInfo>("/api/system"),
     catalogue: () => get<Catalogue>("/api/catalogue"),
+    settings: () => get<{ settings: Settings }>("/api/settings"),
     saveSettings: (s: Partial<Settings>) => call<{ settings: Settings }>("PUT", "/api/settings", s),
 
     spaces: () => get<{ spaces: Space[] }>("/api/spaces"),
@@ -122,6 +123,15 @@ export function createApi(base: string, token?: string) {
     voiceStop: (id: string) => call<VoiceResult>("POST", "/api/voice/stop", { id }),
     voiceCancel: (id: string) => call<{ ok: boolean }>("POST", "/api/voice/cancel", { id }),
 
+    fixTranscript: (sessionId: number) => call<JobRes>("POST", `/api/sessions/${sessionId}/transcript/fix`),
+    recheckTranscript: (sessionId: number) => call<JobRes>("POST", `/api/sessions/${sessionId}/transcript/recheck`),
+    undoFix: (turnId: number, n: number) => call<{ turn: Turn }>("DELETE", `/api/turns/${turnId}/fixes/${n}`),
+    informant: () => get<CovrStatus>("/api/informant"),
+    informantSaved: (fresh = false) => get<{ companies: InformantCompany[] }>("/api/informant/saved" + qs({ fresh: fresh || undefined })),
+    informantSearch: (q: string) => get<{ results: InformantHit[] }>("/api/informant/search" + qs({ q })),
+    informantUse: (space_id: number, company_number: string) => call<CompanyAdded>("POST", "/api/informant/use", { space_id, company_number }),
+    informantLookup: (space_id: number, company_number: string, website = "") =>
+      call<JobRes>("POST", "/api/informant/lookup", { space_id, company_number, website }),
     covr: () => get<CovrStatus>("/api/covr"),
     covrApplications: () => get<{ applications: CovrApplication[] }>("/api/covr/applications"),
     covrImport: (space_id: number, application_id: number) =>
@@ -130,6 +140,11 @@ export function createApi(base: string, token?: string) {
     covrSend: (sessionId: number, body: { items: { item: number; question: string; answer: string }[]; scope: "general" | "application"; application_id?: number | null }) =>
       call<{ covr_exports: CovrExport[] }>("POST", `/api/sessions/${sessionId}/covr/send`, body),
 
+    searchTranscripts: (q: string, spaceId?: number) => get<{ results: TranscriptHit[] }>("/api/transcripts", { q, space_id: spaceId }),
+    saveTranscript: (sessionId: number) => call<{ path: string; folder: string }>("POST", `/api/sessions/${sessionId}/transcript/save`),
+    openPath: (path: string, reveal = false) => call<{ ok: boolean }>("POST", "/api/open", { path, reveal }),
+    ask: (sessionId: number, question: string) => call<JobRes>("POST", `/api/sessions/${sessionId}/ask`, { question }),
+    deleteQuestion: (id: number) => call<{ ok: boolean }>("DELETE", `/api/questions/${id}`),
     progress: (spaceId?: number) => get<Progress>("/api/progress", { space_id: spaceId }),
     openSessionDone: () => call<{ ok: boolean }>("POST", "/api/open-session/done"),
     notes: () => get<NotesStatus>("/api/notes"),
@@ -143,6 +158,12 @@ export function createApi(base: string, token?: string) {
         headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ text: text.slice(0, 2000), voice, rate }),
       });
+      if (!r.ok) throw new Error(await errorText(r));
+      return r.arrayBuffer();
+    },
+
+    turnAudio: async (turnId: number): Promise<ArrayBuffer> => {
+      const r = await fetch(`${base}/api/turns/${turnId}/audio`, { headers });
       if (!r.ok) throw new Error(await errorText(r));
       return r.arrayBuffer();
     },

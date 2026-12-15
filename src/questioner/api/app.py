@@ -5,6 +5,11 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
+import re
+import subprocess
+import sys
+import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from importlib.metadata import version
@@ -17,8 +22,24 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import APP_ID, actions, claude, covr, extract, notes, progress, prompts, report, tts, voice
+from .. import (
+    APP_ID,
+    actions,
+    claude,
+    covr,
+    extract,
+    fixes,
+    informant,
+    notes,
+    progress,
+    prompts,
+    report,
+    transcripts,
+    tts,
+    voice,
+)
 from .. import settings as paths
+from ..delivery import delivery as measure_delivery
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs, QueueFull
 from ..live import Busy, Live
@@ -46,9 +67,15 @@ class SettingsIn(Strict):
     hands_free: bool | None = None
     stt_model: Literal["small.en", "base.en", "tiny.en"] | None = None
     polish: bool | None = None
+    recheck_model: Literal["large-v3-turbo", "medium.en", "small.en"] | None = None
+    keep_audio: bool | None = None
+    my_words: str | None = Field(default=None, max_length=3000)
+    fix_transcript: bool | None = None
     input_device: str | None = Field(default=None, max_length=200)
     auto_end_seconds: int | None = Field(default=None, ge=5, le=60)
     covr_dir: str | None = Field(default=None, max_length=400)
+    transcript_dir: str | None = Field(default=None, max_length=400)
+    informant_dir: str | None = Field(default=None, max_length=400)
     tts_engine: Literal["browser", "piper"] | None = None
     piper_voice: str | None = Field(default=None, pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
 
@@ -149,6 +176,15 @@ class TurnPatch(Strict):
     text: str = Field(max_length=20_000)
 
 
+class CompanyIn(Strict):
+    space_id: int
+    company_number: str = Field(pattern=informant.COMPANY_NUMBER_RX)
+
+
+class LookupIn(CompanyIn):
+    website: str = Field(default="", max_length=300, pattern=r"^(https?://\S+)?$")
+
+
 class CovrImportIn(Strict):
     space_id: int
     application_id: int = Field(ge=1)
@@ -185,6 +221,15 @@ class VoiceIdOnly(Strict):
     voice: str = Field(pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
 
 
+class AskIn(Strict):
+    question: str = Field(min_length=2, max_length=1000)
+
+
+class OpenIn(Strict):
+    path: str = Field(min_length=1, max_length=600)
+    reveal: bool = False
+
+
 class SessionPatch(Strict):
     title: str = Field(min_length=1, max_length=120)
 
@@ -196,18 +241,59 @@ def _decode(b64: str) -> bytes:
         raise HTTPException(422, "The file couldn't be decoded.") from e
 
 
+KEEP_DAYS = 14  # recordings of sessions never reported go after this long (unless you keep recordings)
+
+
+def default_opener(path: Path, reveal: bool) -> None:
+    """Open a saved transcript, or show it in Explorer. An argument list, never a shell."""
+    if sys.platform == "win32":
+        if reveal:
+            subprocess.Popen(["explorer", f"/select,{path}"])  # noqa: S603,S607
+        else:
+            os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606
+    else:
+        subprocess.Popen(["xdg-open", str(path.parent if reveal else path)])  # noqa: S603,S607
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[\w']+", text.lower().replace("’", "'")))
+
+
+def checked_quotes(quotes: list[dict[str, Any]], turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only quotes that really are in the transcript (fixing the turn number if it's wrong)."""
+    texts = {t["idx"]: _norm(t.get("text") or "") for t in turns}
+    out = []
+    for q in quotes:
+        n = _norm(q.get("quote") or "")
+        if len(n) < 3:
+            continue
+        turn = q.get("turn") if n in texts.get(q.get("turn"), "") else next((i for i, t in texts.items() if n in t), None)
+        if turn is not None and not any(o["turn"] == turn and o["quote"] == q["quote"] for o in out):
+            out.append({"turn": turn, "quote": q["quote"].strip()})
+    return out
+
+
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
                static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
-               speech: voice.Voice | None = None, covr_app: covr.Covr | None = None, piper: tts.Piper | None = None):
+               speech: voice.Voice | None = None, covr_app: covr.Covr | None = None, piper: tts.Piper | None = None,
+               opener=None, informant_app: informant.Informant | None = None, audio: voice.AudioStore | None = None):
     """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
     manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
-    one with a fake microphone and transcriber). `covr_app`: Covr's CLI (tests pass one with a fake runner)."""
+    one with a fake microphone and transcriber). `covr_app` / `informant_app`: Covr's and The Informant's CLIs
+    (tests pass them with fake runners)."""
     complete_fn = complete or claude.complete
     job_runner = jobs or Jobs()
     calls = live or Live(store)
     mic = speech or voice.Voice()
     synth = piper or tts.Piper()
+    open_fn = opener or default_opener
+    audio_store = audio or voice.AudioStore(paths.data_dir() / "audio")
+
+    def transcript_dir() -> Path:
+        d = store.settings().get("transcript_dir") or ""
+        return Path(d) if d else paths.default_transcript_dir()
     cv_link = covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or ""))
+    inf = informant_app or informant.Informant(lambda: informant.folder(store.settings().get("informant_dir") or ""))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -248,18 +334,53 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if rec and rec.session_id == session_id:
             mic.cancel(rec.id)
 
-    def recheck(rec_id: str, turn_id: int) -> None:
-        """Re-transcribe a spoken answer with the accurate model; replace the text unless you fixed it."""
-        def done(text: str) -> None:
+    def heard_done(turn_id: int):
+        """Store a re-check's result unless you corrected the answer yourself (it clears Claude's fixes)."""
+        def done(h: voice.Heard) -> None:
             t = store.turn(turn_id)
-            if t and not t["edited"] and text and text != t["text"]:
-                store.update_turn(turn_id, {"text": text})
-        mic.polish(rec_id, done)
+            if t and not t["edited"] and h.text:
+                store.update_turn(turn_id, {"text": h.text, "heard_by": h.model, "doubts": h.doubts, "heard": "",
+                                            "fixes": []})
+        return done
+
+    def keep_answer(rec_id: str, session_id: int, turn_id: int) -> None:
+        """A spoken answer was stored as a turn: keep its audio (on this PC, until the report unless you keep
+        recordings) and re-check it with the accurate model."""
+        rec = mic.take(rec_id)
+        if rec is None:
+            return
+        try:
+            audio_store.save(session_id, turn_id, rec.audio)
+        except OSError:
+            pass  # a full disk mustn't stop the call
+        if store.settings().get("polish", True):
+            mic.polish(rec, heard_done(turn_id))
+
+    def session_vocab(s: dict[str, Any]) -> str:
+        setup = s.get("setup") or {}
+        return voice.vocabulary(" ".join([setup.get("context", ""), *(setup.get("focus") or [])]),
+                                *(r["text"][:20_000] for r in report.session_resources(store, s)),
+                                own=store.settings().get("my_words", ""))
+
+    def purge_audio() -> None:
+        """Recordings go once the report is written (unless you keep them), and after KEEP_DAYS regardless
+        of the report if you don't keep them. Recordings of deleted sessions always go."""
+        keep = bool(store.settings().get("keep_audio"))
+        for sid in audio_store.sessions():
+            s = store.session(sid)
+            folder = audio_store.folder / str(sid)
+            old = (time.time() - folder.stat().st_mtime) > KEEP_DAYS * 86400
+            if not s or (not keep and (s["status"] == "reported" or old)):
+                audio_store.delete_session(sid)
+
+    purge_audio()
 
     def session_detail(s: dict[str, Any]) -> dict[str, Any]:
         return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
-                "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]), "jobs": job_runner.recent(s["id"])[:5],
+                "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]),
+                "audio_turns": sorted(audio_store.turn_ids(s["id"])), "jobs": job_runner.recent(s["id"])[:5],
                 "covr_exports": store.covr_exports(s["id"]), "notes_exports": store.notes_exports(s["id"]),
+                "questions": store.questions(s["id"]),
                 "space": store.space(s["space_id"]) if s.get("space_id") else None}
 
     @app.get("/health")
@@ -457,11 +578,84 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
         def lines() -> Iterator[bytes]:
             for ev in events:
-                if ev["type"] == "user" and body.recording_id and store.settings().get("polish", True):
-                    recheck(body.recording_id, ev["turn"]["id"])
+                if ev["type"] == "user" and body.recording_id:
+                    keep_answer(body.recording_id, session_id, ev["turn"]["id"])
                 yield (json.dumps(ev) + "\n").encode()
 
         return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+    # -- the transcript's accuracy: fixes, re-checks from recordings, playback ---------------------
+    @app.post("/api/sessions/{session_id}/transcript/fix")
+    def transcript_fix(session_id: int) -> dict[str, Any]:
+        """Claude looks for words the speech model clearly mis-heard and fixes them (each can be undone)."""
+        s = session_or_404(session_id)
+        if s["status"] == "live":
+            raise HTTPException(409, "End the session first.")
+
+        def work(job: Job) -> dict[str, Any]:
+            if mic.polisher.busy(session_id):
+                job.note("Waiting for the re-check of your answers…")
+                mic.polisher.wait(session_id)
+            return fixes.run(store, complete_fn, session_id, force=True, job=job)
+
+        return submit("fix", "Fixing mis-heard words", work, lane="research", session_id=session_id)
+
+    @app.delete("/api/turns/{turn_id}/fixes/{n}")
+    def undo_fix(turn_id: int, n: int) -> dict[str, Any]:
+        if not store.turn(turn_id):
+            raise HTTPException(404, "No such turn.")
+        try:
+            return {"turn": fixes.undo(store, turn_id, n)}
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from e
+
+    @app.post("/api/sessions/{session_id}/transcript/recheck")
+    def transcript_recheck(session_id: int) -> dict[str, Any]:
+        """Transcribe the kept recordings again (after changing the model or your words), then fix."""
+        s = session_or_404(session_id)
+        if s["status"] == "live":
+            raise HTTPException(409, "End the session first.")
+        ids = audio_store.turn_ids(session_id)
+        if not ids:
+            raise HTTPException(409, "No recordings are kept for this session.")
+        settings = store.settings()
+        vocab = session_vocab(s)
+
+        def work(job: Job) -> dict[str, Any]:
+            t = mic.polisher.transcriber
+            t.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
+            mic.polisher.wait(session_id)
+            done = 0
+            for turn_row in store.turns(session_id):
+                if job.cancel.is_set():
+                    break
+                if turn_row["id"] not in ids or turn_row["speaker"] != "you" or turn_row["edited"]:
+                    continue
+                phrases = audio_store.load(session_id, turn_row["id"])
+                if not phrases:
+                    continue
+                job.note(f"Listening to T{turn_row['idx']} again with {t.model_name}…")
+                heard = voice.hear(t, phrases, vocab)
+                if heard:
+                    heard_done(turn_row["id"])(heard)
+                    done += 1
+            out: dict[str, Any] = {"rechecked": done}
+            if settings.get("fix_transcript", True) and done:
+                try:
+                    out.update(fixes.run(store, complete_fn, session_id, job=job))
+                except JobError as e:
+                    job.note(f"Skipped fixing mis-heard words: {e}")
+            return out
+
+        return submit("recheck", "Re-checking your answers from the recordings", work, session_id=session_id)
+
+    @app.get("/api/turns/{turn_id}/audio")
+    def turn_audio(turn_id: int) -> Response:
+        t = store.turn(turn_id)
+        data = audio_store.bytes(t["session_id"], turn_id) if t else None
+        if not data:
+            raise HTTPException(404, "No recording is kept for this answer.")
+        return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.put("/api/turns/{turn_id}")
     def put_turn(turn_id: int, body: TurnPatch) -> dict[str, Any]:
@@ -478,7 +672,15 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             if mic.polisher.busy(session_id):
                 job.note("Re-checking your spoken answers…")
                 mic.polisher.wait(session_id)
-            return report.build(store, complete_fn, session_id, job)
+            if store.settings().get("fix_transcript", True):
+                try:
+                    fixes.run(store, complete_fn, session_id, job=job)
+                except JobError as e:
+                    job.note(f"Skipped fixing mis-heard words: {e}")
+            out = report.build(store, complete_fn, session_id, job)
+            if not store.settings().get("keep_audio"):
+                audio_store.delete_session(session_id)
+            return out
 
         return submit("report", "Writing your report", work, session_id=session_id)
 
@@ -517,6 +719,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         drop_recording(session_id)
         calls.close(session_id)
         store.delete_session(session_id)
+        audio_store.delete_session(session_id)
         return {"ok": True}
 
     # -- Covr: start from an application, send answers to its memory --------------------------------
@@ -540,6 +743,68 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         (updated in place if imported before), ready to tick for a mock interview."""
         space = space_or_404(body.space_id)
         return covr_call(actions.import_covr_application, store, cv_link, space, body.application_id)
+
+    # -- The Informant: company research as a resource ----------------------------------------------
+    def informant_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except informant.InformantError as e:
+            raise HTTPException(502, str(e)) from e
+
+    @app.get("/api/informant")
+    def informant_status() -> dict[str, Any]:
+        return inf.status()
+
+    @app.get("/api/informant/saved")
+    def informant_saved(fresh: bool = False) -> dict[str, Any]:
+        """Companies The Informant has already researched (its index, newest first)."""
+        data = informant_call(inf.saved, fresh=fresh)
+        rows = [{k: c.get(k) for k in ("company_number", "name", "status", "website", "description", "sectors",
+                                        "generated_at")} | {"title": (c.get("wikipedia") or {}).get("title")
+                                                            if isinstance(c.get("wikipedia"), dict) else None}
+                for c in data["companies"] if isinstance(c, dict) and c.get("company_number")]
+        rows.sort(key=lambda c: str(c.get("generated_at") or ""), reverse=True)
+        return {"companies": rows}
+
+    @app.get("/api/informant/search")
+    def informant_search(q: str) -> dict[str, Any]:
+        """Companies House matches for a name (to research one that isn't saved yet)."""
+        q = q.strip()
+        if not 2 <= len(q) <= 120:
+            raise HTTPException(422, "Type 2 to 120 characters.")
+        return {"results": informant_call(inf.search, q)}
+
+    @app.post("/api/informant/use")
+    def informant_use(body: CompanyIn) -> dict[str, Any]:
+        """A saved profile becomes a resource of the space (updated in place if added before)."""
+        space = space_or_404(body.space_id)
+        profile = informant_call(inf.profile, body.company_number)
+        if not profile:
+            raise HTTPException(404, "The Informant has no saved profile for that company.")
+        return actions.add_company_research(store, space, profile)
+
+    @app.post("/api/informant/lookup")
+    def informant_lookup(body: LookupIn) -> dict[str, Any]:
+        """Research a company now (a few minutes), then add it as a resource. One at a time."""
+        space = space_or_404(body.space_id)
+        ok, why = informant.check(inf.get_dir())
+        if not ok:
+            raise HTTPException(409, why)
+        if any(j["kind"] == "company" for j in job_runner.active()):
+            raise HTTPException(409, "A company is already being researched; wait for it to finish.")
+
+        def work(job: Job) -> dict[str, Any]:
+            job.note("Starting The Informant (it can take a minute to load)…")
+            try:
+                result = inf.lookup(body.company_number, website=body.website, progress=job.note, cancel=job.cancel)
+            except informant.InformantError as e:
+                raise JobError(str(e)) from e
+            profile = result.get("profile")
+            if not isinstance(profile, dict):
+                raise JobError("The Informant returned no profile.")
+            return actions.add_company_research(store, space, profile)
+
+        return submit("company", f"Researching company {body.company_number}", work, lane="lookup")
 
     def answer_items(s: dict[str, Any]) -> list[dict[str, Any]]:
         """The report's answers with the user's exact words (only items where they said something)."""
@@ -603,6 +868,69 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             store.add_covr_export(session_id, i.item, i.question.strip(), i.answer.strip(), scope=body.scope,
                                   application_id=app_id, fact_id=f.get("id"))
         return {"covr_exports": store.covr_exports(s["id"])}
+
+    # -- transcripts: search, save as a file, ask about a session ------------------------------------
+    @app.get("/api/transcripts")
+    def search_transcripts(q: str = "", space_id: int | None = None) -> dict[str, Any]:
+        """Sessions whose transcript contains every word of `q`, with the matching turns."""
+        return {"results": transcripts.search(store, q[:200], space_id)}
+
+    @app.post("/api/sessions/{session_id}/transcript/save")
+    def save_transcript(session_id: int) -> dict[str, Any]:
+        s = session_or_404(session_id)
+        text = transcripts.markdown(s, store.turns(session_id), name=store.settings().get("name", ""))
+        try:
+            path = transcripts.save(transcript_dir(), transcripts.filename(s), text)
+        except OSError as e:
+            raise HTTPException(500, f"Couldn't save the transcript: {e}") from e
+        return {"path": str(path), "folder": str(path.parent)}
+
+    @app.post("/api/open")
+    def open_path(body: OpenIn) -> dict[str, Any]:
+        """Open a transcript Questioner saved (or show it in its folder). Only files inside that folder."""
+        folder = transcript_dir().resolve()
+        try:
+            path = Path(body.path).resolve()
+        except OSError as e:
+            raise HTTPException(422, "Not a valid path.") from e
+        if folder not in path.parents or not path.is_file():
+            raise HTTPException(403, "Only transcripts saved by Questioner can be opened.")
+        open_fn(path, body.reveal)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/ask")
+    def ask(session_id: int, body: AskIn) -> dict[str, Any]:
+        """A question about how the session went, answered by Claude from the transcript, report and
+        measured delivery. The answer (with quotes checked against the transcript) is stored."""
+        s = session_or_404(session_id)
+        turns = store.turns(session_id)
+        if not any(t["speaker"] == "you" and (t.get("text") or "").strip() for t in turns):
+            raise HTTPException(422, "There's nothing of yours in this transcript to ask about yet.")
+        if any(j["kind"] == "ask" and j["state"] in ("queued", "running") for j in job_runner.recent(session_id)):
+            raise HTTPException(409, "Claude is still answering your last question.")
+        space = store.space(s["space_id"]) if s.get("space_id") else None
+        settings = store.settings()
+        model = claude.choose_turn_model((space or {}).get("turn_model"), settings.get("turn_model"))
+        question = body.question.strip()
+
+        def work(job: Job) -> dict[str, Any]:
+            job.note("Claude is reading the transcript…")
+            history = [h for h in store.questions(session_id) if h["answer"]]
+            r = complete_fn(prompts.ask_system(space, s["mode"], settings.get("spelling", "british")),
+                            prompts.ask_user(s, turns, measure_delivery(turns), history, question),
+                            prompts.SessionAnswer, model=model, feature="ask")
+            if r.value is None:
+                raise JobError(r.error or "Claude couldn't answer.")
+            quotes = checked_quotes([q.model_dump() for q in r.value.quotes], turns)
+            qid = store.add_question(session_id, question, r.value.answer.strip(), quotes, model=model)
+            return {"session_id": session_id, "question_id": qid}
+
+        return submit("ask", "Answering your question", work, lane="research", session_id=session_id)
+
+    @app.delete("/api/questions/{question_id}")
+    def delete_question(question_id: int) -> dict[str, Any]:
+        store.delete_question(question_id)
+        return {"ok": True}
 
     # -- MyHub Notes ----------------------------------------------------------------------------------
     @app.get("/api/notes")
@@ -680,7 +1008,9 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         return {"available": ok, "reason": why, "devices": voice.input_devices() if ok else [],
                 "models": [{"id": m, "label": label} for m, label in voice.MODELS],
                 "model": t.model_name, "model_status": t.status, "model_error": t.error,
-                "polish_model": voice.POLISH_MODEL, "polish_status": mic.polisher.transcriber.status,
+                "polish_model": mic.polisher.transcriber.model_name, "polish_status": mic.polisher.transcriber.status,
+                "polish_error": mic.polisher.transcriber.error,
+                "recheck_models": [{"id": m, "label": label} for m, label in voice.RECHECK_MODELS],
                 "models_dir": str(voice.models_dir())}
 
     @app.post("/api/voice/prepare")
@@ -690,6 +1020,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if not ok:
             raise HTTPException(503, why)
         settings = store.settings()
+        mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
         mic.prepare(settings.get("stt_model") or voice.DEFAULT_MODEL, recheck=bool(settings.get("polish", True)))
         return {"model": mic.transcriber.model_name, "model_status": mic.transcriber.status}
 
@@ -702,9 +1033,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if not ok:
             raise HTTPException(503, why)
         settings = store.settings()
-        setup = s.get("setup") or {}
-        vocab = voice.vocabulary(" ".join([setup.get("context", ""), *(setup.get("focus") or [])]),
-                                 *(r["text"][:20_000] for r in report.session_resources(store, s)))
+        mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
+        vocab = session_vocab(s)
         try:
             rec = mic.start(s["id"], model=settings.get("stt_model") or voice.DEFAULT_MODEL,
                             device=settings.get("input_device") or "", vocab=vocab,
