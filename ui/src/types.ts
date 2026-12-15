@@ -151,6 +151,86 @@ export interface Resource {
   use_by_default: boolean;
   chars: number;
   created_at: string;
+  /** The interview role it belongs to (Interview prep); null = the space's own. */
+  role_id?: number | null;
+  /** Generally useful: found first when adding from the library. */
+  general?: boolean;
+}
+
+/** A resource found in the library (any interview's, or a generally useful one). */
+export interface LibraryItem {
+  id: number;
+  role_id: number | null;
+  title: string;
+  filename: string;
+  general: boolean;
+  chars: number;
+  preview: string;
+  role_title: string | null;
+  company: string | null;
+  updated_at: string;
+}
+
+export interface RoleSummary {
+  id: number;
+  company_id: number;
+  title: string;
+  details: string;
+  questions: number;
+  answered: number;
+  sessions: number;
+  last_session: string | null;
+  active_at: string;
+}
+
+export interface Company {
+  id: number;
+  name: string;
+  company_number: string;
+  roles: RoleSummary[];
+  active_at: string;
+}
+
+export interface Role {
+  id: number;
+  company_id: number;
+  company: string;
+  company_number: string;
+  title: string;
+  details: string;
+  setup: { mode?: ModeKey; length?: number; difficulty?: "gentle" | "realistic" | "tough"; focus?: string[]; use_prep?: boolean };
+  covr_application_id: number | null;
+  covr_label: string;
+  updated_at: string;
+}
+
+export interface PrepQuestion {
+  id: number;
+  role_id: number;
+  idx: number;
+  question: string;
+  category: string;
+  why: string;
+  bullets: string;
+  mine: boolean;
+  notes_hash: string;
+  notes_at: string | null;
+}
+
+export interface RoleDetail {
+  role: Role;
+  resources: Resource[];
+  questions: PrepQuestion[];
+  sessions: SessionRow[];
+  generating: boolean;
+  notes: { available: boolean; topic: string; pending: number; reason: string };
+}
+
+export interface NotesResult {
+  available: boolean;
+  sent: number;
+  topic?: string;
+  reason: string;
 }
 
 export interface Setup {
@@ -178,6 +258,9 @@ export interface SessionRow {
   score: number | null;
   answers: number;
   color: number | null;
+  role_id?: number | null;
+  role_title?: string | null;
+  company?: string | null;
 }
 
 export interface RubricScore {

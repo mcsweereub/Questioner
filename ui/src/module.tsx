@@ -18,7 +18,7 @@ export interface HubModuleProps {
   theme?: "light" | "dark";
   /** Lets the hub open another app's view, e.g. navigate("informant", "/company/09446231"). */
   navigate?: (appId: string, path: string) => void;
-  /** View to open first: "home", "history", "settings", "new-space", "space:<id>", "setup:<id>" or "session:<id>". */
+  /** View to open first: "home", "history", "settings", "new-space", "space:<id>", "setup:<id>", "session:<id>" or "interviews" / "interviews:<role id>". */
   initialView?: string;
 }
 

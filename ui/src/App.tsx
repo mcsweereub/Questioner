@@ -6,6 +6,7 @@ import { CallView } from "./views/CallView";
 import { CovrView } from "./views/CovrView";
 import { HistoryView } from "./views/HistoryView";
 import { HomeView } from "./views/HomeView";
+import { InterviewsView } from "./views/InterviewsView";
 import { NewSpaceView } from "./views/NewSpaceView";
 import { ProgressView } from "./views/ProgressView";
 import { ReportView } from "./views/ReportView";
@@ -14,7 +15,7 @@ import { SetupView } from "./views/SetupView";
 import { SpaceView } from "./views/SpaceView";
 import { TranscriptView } from "./views/TranscriptView";
 
-export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr" | "progress" | "transcript";
+export type View = "home" | "history" | "settings" | "new-space" | "space" | "setup" | "session" | "covr" | "progress" | "transcript" | "interviews";
 
 /** Shared across views. `version` bumps whenever data changes (here, or when a background job
  *  finishes, noticed by polling the backend), so every view reloads. */
@@ -30,8 +31,9 @@ export interface Shell {
 }
 
 const POLL_MS = 3000;
-const LINKED = /^(space|setup|session|covr|progress|transcript):(\d+)$/;
-const PLAIN: View[] = ["home", "history", "progress", "settings", "new-space"];
+const LINKED = /^(space|setup|session|covr|progress|transcript|interviews):(\d+)$/;
+const PLAIN: View[] = ["home", "history", "progress", "settings", "new-space", "interviews"];
+const INTERVIEW_KEY = "interview";
 
 export function App({ navigate, initialView }: { navigate?: (appId: string, path: string) => void; initialView?: string }) {
   const api = useApi();
@@ -111,9 +113,18 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
     [status, catalogue, spaces, version, changed, id, navigate],
   );
 
+  // Interview prep has its own screen (companies, roles, likely questions): "setup" for it goes there.
+  const interviewSpace = spaces.find((s) => s.key === INTERVIEW_KEY) ?? null;
+  useEffect(() => {
+    if (view === "setup" && interviewSpace && id === interviewSpace.id) {
+      setView("interviews");
+      setId(null);
+    }
+  }, [view, id, interviewSpace]);
+
   const visible = spaces.filter((s) => !s.archived);
   const jobs = status?.jobs ?? [];
-  const spaceOn = (s: Space) => (view === "space" || view === "setup") && id === s.id;
+  const spaceOn = (s: Space) => ((view === "space" || view === "setup") && id === s.id) || (view === "interviews" && s.key === INTERVIEW_KEY);
 
   return (
     <div className="qst-shell">
@@ -187,7 +198,8 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
             {view === "settings" && <SettingsView shell={shell} />}
             {view === "new-space" && <NewSpaceView shell={shell} />}
             {view === "space" && id != null && <SpaceView key={id} shell={shell} spaceId={id} />}
-            {view === "setup" && id != null && <SetupView key={id} shell={shell} spaceId={id} />}
+            {view === "setup" && id != null && id !== interviewSpace?.id && <SetupView key={id} shell={shell} spaceId={id} />}
+            {view === "interviews" && <InterviewsView shell={shell} roleId={id} />}
             {view === "session" && id != null && <SessionView key={id} shell={shell} sessionId={id} />}
             {view === "transcript" && id != null && <TranscriptView key={id} shell={shell} sessionId={id} />}
             {view === "progress" && <ProgressView key={id ?? "all"} shell={shell} spaceId={id} />}

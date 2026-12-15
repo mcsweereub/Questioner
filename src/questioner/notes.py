@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,9 @@ def topics() -> list[str]:
 
 
 def tag(text: str) -> str:
-    return re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")[:40]
+    """A tag from a name: accents folded (Kōwhai Labs -> kowhai-labs)."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9-]+", "-", plain.lower()).strip("-")[:40]
 
 
 def send(requests: list[dict[str, Any]]) -> int:

@@ -7,7 +7,7 @@ const shown = (c: InformantCompany) => c.title || c.name || c.company_number;
 
 /** Company research from The Informant: a saved profile (or a new research run) becomes a resource.
  *  Hidden when The Informant isn't found. Collapsed unless `prominent` (interviews). */
-export function CompanyPanel({ spaceId, prominent, suggest, onAdded }: { spaceId: number; prominent: boolean; suggest: string; onAdded: (r: Resource) => void }) {
+export function CompanyPanel({ spaceId, roleId = null, prominent, suggest, onAdded }: { spaceId: number; roleId?: number | null; prominent: boolean; suggest: string; onAdded: (r: Resource) => void }) {
   const api = useApi();
   const [available, setAvailable] = useState(false);
   const [open, setOpen] = useState(prominent);
@@ -54,7 +54,7 @@ export function CompanyPanel({ spaceId, prominent, suggest, onAdded }: { spaceId
     setBusy(number);
     setError(null);
     try {
-      done(await api.informantUse(spaceId, number));
+      done(await api.informantUse(spaceId, number, roleId));
     } catch (e) {
       setError(String((e as Error).message ?? e));
     } finally {
@@ -77,7 +77,7 @@ export function CompanyPanel({ spaceId, prominent, suggest, onAdded }: { spaceId
   const research = async (number: string) => {
     setError(null);
     try {
-      setJob((await api.informantLookup(spaceId, number)).job);
+      setJob((await api.informantLookup(spaceId, number, "", roleId)).job);
       setHits(null);
     } catch (e) {
       setError(String((e as Error).message ?? e));

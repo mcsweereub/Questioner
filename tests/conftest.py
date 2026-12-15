@@ -93,6 +93,14 @@ class FakeClaude:
                 prompts.Quote(turn=2, quote="habit tracker with FastAPI"),
                 prompts.Quote(turn=9, quote="and pytest"),                 # wrong turn: fixed to T2
                 prompts.Quote(turn=2, quote="I led a team of twenty")])    # never said: dropped
+        elif schema is prompts.PrepQuestions:
+            value = prompts.PrepQuestions(questions=[
+                prompts.PrepQuestion(question="Why do you want to work at Monzo?", category="Motivation",
+                                     why="Almost always asked; the advert stresses the mission."),
+                prompts.PrepQuestion(question="Tell me about a time you disagreed with a colleague.",
+                                     category="Behavioural", why="Teamwork is in the advert."),
+                prompts.PrepQuestion(question="Why do you want to work at Monzo?", category="Motivation",
+                                     why="A repeat: dropped.")])
         elif schema is prompts.TranscriptFixes:
             value = prompts.TranscriptFixes(fixes=list(self.fixes))
         else:

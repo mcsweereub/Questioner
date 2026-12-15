@@ -54,6 +54,14 @@ formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) 
 - Ask about a session: a job on the research lane with the turn model, one at a time per session (409).
   `prompts.ask_*` fence report, delivery, transcript and earlier questions; `checked_quotes` keeps only quotes
   found in the transcript and fixes their turn numbers. Stored in `session_questions`.
+- Interviews (`interviews.py`, Interview prep only; other spaces keep SetupView): `companies` (names unique
+  ignoring case) > `roles` (a saved interview; the same title at the same company is the same role) >
+  sessions (`role_id`). Role resources have `role_id` and stay out of the space's own list; `general` marks
+  generally useful ones; `library()` lists each copy once. Likely questions (`prompts.PrepQuestions`, report
+  model, a `prep` job on the research lane, one at a time per role) go in `prep_questions` with the user's
+  bullets. Bullets go to Orpheus Notes only by append (the inbox can't edit): `notes_hash` records what was
+  sent, a changed answer is appended again with "(updated)". Sent on session start and on Save to Notes.
+  `setup["prep"]` is the snapshot practice uses (`<prepared_questions>` / `<prepared_answers>` fences).
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
 - Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).

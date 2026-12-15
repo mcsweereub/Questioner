@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
+import type { Company, LibraryItem, NotesResult, PrepQuestion, RoleDetail, Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -101,12 +101,32 @@ export function createApi(base: string, token?: string) {
       call<{ resource: Resource }>("POST", `/api/spaces/${spaceId}/resources`, { text, title, use_by_default }),
     uploadResource: async (spaceId: number, file: File, use_by_default = true) =>
       call<{ resource: Resource }>("POST", `/api/spaces/${spaceId}/resources/upload`, { filename: file.name, data_base64: await fileToBase64(file), use_by_default }),
-    updateResource: (id: number, r: { title?: string; text?: string; use_by_default?: boolean }) => call<{ resource: Resource }>("PUT", `/api/resources/${id}`, r),
+    updateResource: (id: number, r: { title?: string; text?: string; use_by_default?: boolean; general?: boolean }) => call<{ resource: Resource }>("PUT", `/api/resources/${id}`, r),
     deleteResource: (id: number) => call<{ ok: boolean }>("DELETE", `/api/resources/${id}`),
 
     sessions: (spaceId?: number) => get<{ sessions: SessionRow[] }>("/api/sessions", { space_id: spaceId }),
-    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string; covr_application_id?: number | null; covr_label?: string }) =>
-      call<SessionDetail>("POST", "/api/sessions", body),
+    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string; covr_application_id?: number | null; covr_label?: string; role_id?: number | null; use_prep?: boolean }) =>
+      call<SessionDetail & { notes?: NotesResult }>("POST", "/api/sessions", body),
+    fileSession: (id: number, role_id: number | null) => call<unknown>("POST", `/api/sessions/${id}/file`, { role_id }),
+
+    interviews: () => get<{ space_id: number; companies: Company[]; unfiled: SessionRow[] }>("/api/interviews"),
+    addRole: (body: { company?: string; title?: string; details?: string; copy_ids?: number[]; covr_application_id?: number | null }) =>
+      call<RoleDetail>("POST", "/api/roles", body),
+    role: (id: number) => get<RoleDetail>(`/api/roles/${id}`),
+    updateRole: (id: number, body: { title?: string; details?: string }) => call<RoleDetail>("PUT", `/api/roles/${id}`, body),
+    deleteRole: (id: number) => call<{ ok: boolean }>("DELETE", `/api/roles/${id}`),
+    renameCompany: (id: number, name: string) => call<unknown>("PUT", `/api/companies/${id}`, { name }),
+    addRoleResource: (roleId: number, text: string, title = "") =>
+      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources`, { text, title }),
+    uploadRoleResource: async (roleId: number, file: File, title = "") =>
+      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/upload`, { filename: file.name, data_base64: await fileToBase64(file), title }),
+    copyResource: (roleId: number, resource_id: number) => call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/copy`, { resource_id }),
+    library: (q: string, roleId?: number) => get<{ resources: LibraryItem[] }>("/api/library", { q, role_id: roleId }),
+    generateQuestions: (roleId: number) => call<JobRes>("POST", `/api/roles/${roleId}/questions/generate`),
+    addPrep: (roleId: number, question: string) => call<{ question: PrepQuestion }>("POST", `/api/roles/${roleId}/questions`, { question }),
+    updatePrep: (id: number, body: { question?: string; bullets?: string }) => call<{ question: PrepQuestion }>("PUT", `/api/prep/${id}`, body),
+    deletePrep: (id: number) => call<{ ok: boolean }>("DELETE", `/api/prep/${id}`),
+    roleNotes: (roleId: number) => call<NotesResult>("POST", `/api/roles/${roleId}/notes`),
     session: (id: number) => get<SessionDetail>(`/api/sessions/${id}`),
     renameSession: (id: number, title: string) => call<unknown>("PUT", `/api/sessions/${id}`, { title }),
     turn,
@@ -129,13 +149,14 @@ export function createApi(base: string, token?: string) {
     informant: () => get<CovrStatus>("/api/informant"),
     informantSaved: (fresh = false) => get<{ companies: InformantCompany[] }>("/api/informant/saved" + qs({ fresh: fresh || undefined })),
     informantSearch: (q: string) => get<{ results: InformantHit[] }>("/api/informant/search" + qs({ q })),
-    informantUse: (space_id: number, company_number: string) => call<CompanyAdded>("POST", "/api/informant/use", { space_id, company_number }),
-    informantLookup: (space_id: number, company_number: string, website = "") =>
-      call<JobRes>("POST", "/api/informant/lookup", { space_id, company_number, website }),
+    informantUse: (space_id: number, company_number: string, role_id: number | null = null) =>
+      call<CompanyAdded>("POST", "/api/informant/use", { space_id, company_number, role_id }),
+    informantLookup: (space_id: number, company_number: string, website = "", role_id: number | null = null) =>
+      call<JobRes>("POST", "/api/informant/lookup", { space_id, company_number, website, role_id }),
     covr: () => get<CovrStatus>("/api/covr"),
     covrApplications: () => get<{ applications: CovrApplication[] }>("/api/covr/applications"),
-    covrImport: (space_id: number, application_id: number) =>
-      call<{ resources: Resource[]; context: string; application: { id: number; label: string } }>("POST", "/api/covr/import", { space_id, application_id }),
+    covrImport: (space_id: number, application_id: number, role_id: number | null = null) =>
+      call<{ resources: Resource[]; context: string; application: { id: number; label: string } }>("POST", "/api/covr/import", { space_id, application_id, role_id }),
     covrDraft: (sessionId: number) => call<JobRes>("POST", `/api/sessions/${sessionId}/covr/draft`),
     covrSend: (sessionId: number, body: { items: { item: number; question: string; answer: string }[]; scope: "general" | "application"; application_id?: number | null }) =>
       call<{ covr_exports: CovrExport[] }>("POST", `/api/sessions/${sessionId}/covr/send`, body),

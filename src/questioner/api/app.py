@@ -30,6 +30,7 @@ from .. import (
     extract,
     fixes,
     informant,
+    interviews,
     notes,
     progress,
     prompts,
@@ -126,9 +127,45 @@ class ResourceIn(Strict):
 
 
 class ResourcePatch(Strict):
-    title: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
     text: str | None = Field(default=None, min_length=1, max_length=200_000)
     use_by_default: bool | None = None
+    general: bool | None = None  # generally useful: found first in the library
+
+
+class RoleIn(Strict):
+    company: str = Field(default="", max_length=120)
+    title: str = Field(default="", max_length=150)
+    details: str = Field(default="", max_length=4000)
+    copy_ids: list[int] = Field(default_factory=list, max_length=30)  # library resources to copy in
+    covr_application_id: int | None = Field(default=None, ge=1)     # make it from a Covr application
+
+
+class RolePatch(Strict):
+    title: str | None = Field(default=None, min_length=1, max_length=150)
+    details: str | None = Field(default=None, max_length=4000)
+    archived: bool | None = None
+
+
+class CompanyPatch(Strict):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class CopyIn(Strict):
+    resource_id: int
+
+
+class PrepIn(Strict):
+    question: str = Field(min_length=3, max_length=400)
+
+
+class PrepPatch(Strict):
+    question: str | None = Field(default=None, min_length=3, max_length=400)
+    bullets: str | None = Field(default=None, max_length=6000)
+
+
+class FileSessionIn(Strict):
+    role_id: int | None = None  # None = not filed under an interview
 
 
 class FileIn(Strict):
@@ -149,6 +186,8 @@ class SessionIn(Strict):
     feedback: Literal["as_you_go", "end"] = "as_you_go"
     covr_application_id: int | None = Field(default=None, ge=1)  # started from a Covr application
     covr_label: str = Field(default="", max_length=200)
+    role_id: int | None = None  # Interview prep: practise for this company and role
+    use_prep: bool = True       # bring the role's prepared questions (and your bullets, for the report)
 
 
 class TurnIn(Strict):
@@ -179,6 +218,7 @@ class TurnPatch(Strict):
 class CompanyIn(Strict):
     space_id: int
     company_number: str = Field(pattern=informant.COMPANY_NUMBER_RX)
+    role_id: int | None = None  # add the research to this interview's resources
 
 
 class LookupIn(CompanyIn):
@@ -188,6 +228,7 @@ class LookupIn(CompanyIn):
 class CovrImportIn(Strict):
     space_id: int
     application_id: int = Field(ge=1)
+    role_id: int | None = None
 
 
 class CovrSendItem(Strict):
@@ -310,6 +351,12 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if not s:
             raise HTTPException(404, "No such space.")
         return s
+
+    def role_or_404(role_id: int) -> dict[str, Any]:
+        r = store.role(role_id)
+        if not r:
+            raise HTTPException(404, "No such interview.")
+        return r
 
     def resource_or_404(res_id: int) -> dict[str, Any]:
         r = store.resource(res_id)
@@ -546,12 +593,21 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions")
     def start_session(body: SessionIn) -> dict[str, Any]:
         space = space_or_404(body.space_id)
+        if body.role_id is not None:
+            role_or_404(body.role_id)
         try:
             s = actions.create_session(store, space, body.mode, body.model_dump(exclude={"space_id", "mode"}))
         except actions.ActionError as e:
-            raise HTTPException(422, "This space doesn't offer that mode.") from e
+            raise HTTPException(422, str(e)) from e
         calls.warm(s)
-        return session_detail(s)
+        out = session_detail(s)
+        if body.role_id is not None:
+            # Your prepared answers go to Notes as you start practising (new and changed ones only).
+            try:
+                out["notes"] = interviews.send_notes(store, body.role_id)
+            except (OSError, interviews.InterviewError) as e:
+                out["notes"] = {"available": True, "sent": 0, "reason": f"Couldn't save to Notes: {e}"}
+        return out
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: int) -> dict[str, Any]:
@@ -561,6 +617,160 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     def put_session(session_id: int, body: SessionPatch) -> dict[str, Any]:
         session_or_404(session_id)
         return {"session": store.update_session(session_id, {"title": body.title.strip()})}
+
+    @app.post("/api/sessions/{session_id}/file")
+    def file_session(session_id: int, body: FileSessionIn) -> dict[str, Any]:
+        """File a practice interview under a company and role (or take it out again)."""
+        session_or_404(session_id)
+        if body.role_id is not None:
+            role_or_404(body.role_id)
+        return {"session": store.update_session(session_id, {"role_id": body.role_id})}
+
+    # -- Interview prep: companies, roles, their resources and likely questions ---------------------
+    def iv_space() -> dict[str, Any]:
+        s = interviews.interview_space(store)
+        if not s:
+            raise HTTPException(404, "The Interview prep space is missing.")
+        return s
+
+    def role_detail(role_id: int) -> dict[str, Any]:
+        role = role_or_404(role_id)
+        notes_on = notes.inbox() is not None
+        return {"role": role, "resources": store.role_resources(role_id), "questions": store.prep_questions(role_id),
+                "sessions": store.role_sessions(role_id), "generating": role_id in generating,
+                "notes": {"available": notes_on, "topic": interviews.notes_topic(role),
+                          "pending": len(interviews.pending_notes(store, role_id)),
+                          "reason": "" if notes_on else "Saving to Notes works when Questioner runs inside Orpheus."}}
+
+    generating: set[int] = set()
+
+    @app.get("/api/interviews")
+    def list_interviews() -> dict[str, Any]:
+        space = iv_space()
+        return {"space_id": space["id"], "companies": store.companies(), "unfiled": store.unfiled_sessions(space["id"])}
+
+    @app.post("/api/roles")
+    def add_role(body: RoleIn) -> dict[str, Any]:
+        """A new interview: a role at a company (new or existing), optionally from a Covr application."""
+        iv_space()
+        try:
+            if body.covr_application_id:
+                role = covr_call(actions.role_from_covr, store, cv_link, body.covr_application_id, body.details,
+                                 body.copy_ids)
+            else:
+                role = interviews.create_role(store, body.company, body.title, body.details, copy_ids=body.copy_ids)
+        except (actions.ActionError, interviews.InterviewError) as e:
+            raise HTTPException(422, str(e)) from e
+        return role_detail(role["id"])
+
+    @app.get("/api/roles/{role_id}")
+    def get_role(role_id: int) -> dict[str, Any]:
+        return role_detail(role_id)
+
+    @app.put("/api/roles/{role_id}")
+    def put_role(role_id: int, body: RolePatch) -> dict[str, Any]:
+        role_or_404(role_id)
+        store.update_role(role_id, body.model_dump(exclude_none=True))
+        return role_detail(role_id)
+
+    @app.delete("/api/roles/{role_id}")
+    def delete_role(role_id: int) -> dict[str, Any]:
+        """The role, its resources and questions go; its practice interviews stay (unfiled)."""
+        role = role_or_404(role_id)
+        store.delete_role(role_id)
+        if not any(c["id"] == role["company_id"] and c["roles"] for c in store.companies()):
+            store.delete_company(role["company_id"])
+        return {"ok": True}
+
+    @app.put("/api/companies/{company_id}")
+    def put_company(company_id: int, body: CompanyPatch) -> dict[str, Any]:
+        if not store.company(company_id):
+            raise HTTPException(404, "No such company.")
+        other = store.company_named(body.name)
+        if other and other["id"] != company_id:
+            raise HTTPException(409, f"There's already a company called {other['name']}.")
+        return {"company": store.update_company(company_id, {"name": " ".join(body.name.split())})}
+
+    @app.post("/api/roles/{role_id}/resources")
+    def add_role_resource(role_id: int, body: ResourceIn) -> dict[str, Any]:
+        role_or_404(role_id)
+        title = body.title.strip() or body.text.strip().splitlines()[0][:60]
+        return {"resource": store.add_resource(iv_space()["id"], title, body.text.strip(),
+                                               use_by_default=body.use_by_default, role_id=role_id)}
+
+    @app.post("/api/roles/{role_id}/resources/upload")
+    def upload_role_resource(role_id: int, body: FileIn) -> dict[str, Any]:
+        role_or_404(role_id)
+        try:
+            text = extract.text_from_file(body.filename, _decode(body.data_base64))
+        except extract.ExtractError as e:
+            raise HTTPException(422, str(e)) from e
+        title = body.title.strip() or Path(body.filename).stem
+        return {"resource": store.add_resource(iv_space()["id"], title, text, filename=body.filename,
+                                               use_by_default=body.use_by_default, role_id=role_id)}
+
+    @app.post("/api/roles/{role_id}/resources/copy")
+    def copy_role_resource(role_id: int, body: CopyIn) -> dict[str, Any]:
+        """Copy a resource from the library (another interview, or a generally useful one) into this role."""
+        role_or_404(role_id)
+        res = resource_or_404(body.resource_id)
+        if res["space_id"] != iv_space()["id"]:
+            raise HTTPException(422, "Only Interview prep resources can be added here.")
+        return {"resource": interviews.copy_resource(store, res, role_id)}
+
+    @app.get("/api/library")
+    def library(q: str = "", role_id: int | None = None) -> dict[str, Any]:
+        """Interview prep resources to add from: generally useful first, then newest; searched by title,
+        company, role or text."""
+        return {"resources": store.library(iv_space()["id"], q.strip()[:120], exclude_role=role_id)}
+
+    @app.post("/api/roles/{role_id}/questions/generate")
+    def generate_questions(role_id: int) -> dict[str, Any]:
+        """Claude lists the likely questions (15 the first time, 8 more after that)."""
+        role_or_404(role_id)
+        if role_id in generating:
+            raise HTTPException(409, "Claude is already working on this interview's questions.")
+        generating.add(role_id)
+
+        def work(job: Job) -> dict[str, Any]:
+            try:
+                return interviews.generate(store, complete_fn, role_id, job=job)
+            finally:
+                generating.discard(role_id)
+
+        try:
+            return submit("prep", "Working out the likely questions", work, lane="research")
+        except HTTPException:
+            generating.discard(role_id)
+            raise
+
+    @app.post("/api/roles/{role_id}/questions")
+    def add_prep(role_id: int, body: PrepIn) -> dict[str, Any]:
+        role_or_404(role_id)
+        return {"question": store.add_prep_question(role_id, " ".join(body.question.split()), mine=True)}
+
+    @app.put("/api/prep/{qid}")
+    def put_prep(qid: int, body: PrepPatch) -> dict[str, Any]:
+        if not store.prep_question(qid):
+            raise HTTPException(404, "No such question.")
+        v = body.model_dump(exclude_none=True)
+        if "question" in v:
+            v["question"] = " ".join(v["question"].split())
+        return {"question": store.update_prep_question(qid, v)}
+
+    @app.delete("/api/prep/{qid}")
+    def delete_prep(qid: int) -> dict[str, Any]:
+        store.delete_prep_question(qid)
+        return {"ok": True}
+
+    @app.post("/api/roles/{role_id}/notes")
+    def role_notes(role_id: int) -> dict[str, Any]:
+        """Send new and changed answers to Orpheus Notes (one note per role)."""
+        role_or_404(role_id)
+        try:
+            return interviews.send_notes(store, role_id)
+        except OSError as e:
+            raise HTTPException(502, f"Couldn't save to Notes: {e}") from e
 
     @app.post("/api/sessions/{session_id}/turn")
     def turn(session_id: int, body: TurnIn) -> StreamingResponse:
@@ -742,7 +952,9 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         """A Covr application's job advert, company research and CV become resources of the space
         (updated in place if imported before), ready to tick for a mock interview."""
         space = space_or_404(body.space_id)
-        return covr_call(actions.import_covr_application, store, cv_link, space, body.application_id)
+        if body.role_id is not None:
+            role_or_404(body.role_id)
+        return covr_call(actions.import_covr_application, store, cv_link, space, body.application_id, body.role_id)
 
     # -- The Informant: company research as a resource ----------------------------------------------
     def informant_call(fn, *args, **kwargs):
@@ -781,7 +993,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         profile = informant_call(inf.profile, body.company_number)
         if not profile:
             raise HTTPException(404, "The Informant has no saved profile for that company.")
-        return actions.add_company_research(store, space, profile)
+        return actions.add_company_research(store, space, profile, body.role_id)
 
     @app.post("/api/informant/lookup")
     def informant_lookup(body: LookupIn) -> dict[str, Any]:
@@ -802,7 +1014,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             profile = result.get("profile")
             if not isinstance(profile, dict):
                 raise JobError("The Informant returned no profile.")
-            return actions.add_company_research(store, space, profile)
+            return actions.add_company_research(store, space, profile, body.role_id)
 
         return submit("company", f"Researching company {body.company_number}", work, lane="lookup")
 

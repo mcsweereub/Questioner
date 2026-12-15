@@ -55,12 +55,19 @@ def test_prepare_from_a_covr_application(db, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "covr_link", lambda store: covr.Covr(lambda: d, run=fake))
     assert cli.run(["covr-applications"], db=db)["applications"][0]["company"] == "Monzo"
     out = cli.run(["prepare", "--space", "interview", "--covr-application", "3"], db=db)["session"]
-    assert out["context"] == "Backend Engineer at Monzo, London"
+    # In Interview prep a Covr application becomes a company and role, with its material as the role's resources.
+    assert out["context"] == "Backend Engineer at Monzo. Based in London."
     assert out["resources"] == ["Job advert: Backend Engineer at Monzo", "Company research: Monzo", "CV: My CV"]
     assert out["covr_application"] == {"id": 3, "label": "Backend Engineer at Monzo"}
+    assert out["interview"]["company"] == "Monzo" and out["interview"]["role"] == "Backend Engineer"
     st = Store(db)
     assert st.session(out["id"])["setup"]["covr_application_id"] == 3
+    assert st.session(out["id"])["role_id"] == out["interview"]["role_id"]
     st.close()
+    # Again for the same application: the same role.
+    again = cli.run(["prepare", "--space", "interview", "--covr-application", "3", "--no-open"], db=db)["session"]
+    assert again["interview"]["role_id"] == out["interview"]["role_id"]
+    assert cli.run(["interviews"], db=db)["interviews"][0]["practice_sessions"] == 2
 
 
 def test_report_and_sessions(db):

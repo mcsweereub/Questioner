@@ -114,7 +114,9 @@ Measured on this laptop with real Claude (2026-12-07):
 - British spelling by default.
 
 ## Data (`.questioner_data/questioner.sqlite3`)
-`spaces`, `resources`, `sessions` (space, mode, settings, status), `turns` (speaker, text, start/end
+`spaces`, `companies` and `roles` (Interview prep: a role is a saved interview), `resources` (a space's, or
+a role's with `role_id`; `general` = generally useful), `prep_questions` (likely questions, your bullets,
+what was sent to Notes), `sessions` (space, mode, settings, status, `role_id`), `turns` (speaker, text, start/end
 times, audio ms, edited flag), `reports` (JSON), `segments` (topics), `covr_exports` (what was sent, so
 nothing is sent twice). Audio isn't kept by default (a setting keeps it for playback in the report).
 
@@ -145,3 +147,10 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
    on whole answers in chunks of phrases, with word confidence; "My words" primes recognition; each answer's
    audio is kept on this PC until the report (or for good, opt-in) for re-checks and playback; Claude fixes
    clearly mis-heard words before the report (checked: short spans, fillers and negations unchanged, undoable).
+10. ✅ **Interviews by company and role** (2026-12-15): Interview prep gets its own screen: a tab per company,
+   a sub-tab per role, each role a saved interview (details, its own titled resources, practice sessions).
+   Library search across interviews and a "generally useful" flag. A prep step between details and practice:
+   Claude lists the likely questions (`PrepQuestions`), you write bullet answers, which go to Orpheus Notes
+   (append; "(updated)" when changed) when practice starts or on Save to Notes. Practice brings the prepared
+   questions into the interviewer's prompt and the report checks whether the points were used. CLI
+   `interviews`, `prep`, `prepare --role-id/--employer/--role/--no-prep`.

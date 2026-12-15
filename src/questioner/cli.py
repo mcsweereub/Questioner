@@ -11,8 +11,10 @@ one JSON object: `{"ok": true, ...}`, or `{"ok": false, "error": {"message": ...
   questioner search WORDS [--space S]     sessions whose transcript contains the words, with snippets
   questioner covr-applications            Covr's applications (to practise for one)
   questioner companies                    companies The Informant has researched (company research)
+  questioner interviews                   Interview prep: each company and role, prep progress, sessions
+  questioner prep ROLE_ID                 a role's likely questions and the user's bullet-point answers
   questioner prepare --space S [--mode M] [--context TEXT] [--focus F]... [--covr-application ID]
-                     [--company NUMBER|NAME]
+                     [--company NUMBER|NAME] [--role-id ID | --employer NAME --role TITLE] [--no-prep]
                      [--length N] [--difficulty gentle|realistic|tough] [--no-open]
                                           set up a session; the app opens it (the call starts there)
   questioner install-skill [--print] [--dest DIR]
@@ -30,7 +32,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import actions, covr, informant, progress, settings, transcripts
+from . import actions, covr, informant, interviews, progress, settings, transcripts
 from .spaces import MODES
 from .store import Store
 
@@ -157,21 +159,82 @@ def find_company(link: informant.Informant, wanted: str) -> str:
     raise CliError(f"{wanted!r} matches several companies: " + ", ".join(f"{c['name']} ({c['company_number']})" for c in hits))
 
 
+def cmd_interviews(store: Store, _a) -> dict[str, Any]:
+    """Interview prep: every company and role, with how far the prep has got."""
+    out = []
+    for c in store.companies():
+        for r in c["roles"]:
+            out.append({"role_id": r["id"], "company": c["name"], "role": r["title"], "details": r["details"],
+                        "questions": r["questions"], "answered": r["answered"], "practice_sessions": r["sessions"],
+                        "last_practised": (r["last_session"] or "")[:10] or None})
+    return {"interviews": out}
+
+
+def cmd_prep(store: Store, a) -> dict[str, Any]:
+    """One role's likely questions and the user's bullet-point answers."""
+    role = store.role(a.id)
+    if not role:
+        raise CliError(f"No interview {a.id}. See `questioner interviews`.")
+    return {"interview": {"role_id": role["id"], "company": role["company"], "role": role["title"],
+                          "details": role["details"],
+                          "resources": [r["title"] for r in store.role_resources(role["id"])]},
+            "questions": [{"category": q["category"], "question": q["question"], "why": q["why"],
+                           "answer_bullets": q["bullets"]} for q in store.prep_questions(role["id"])],
+            "practice_sessions": [{"id": s["id"], "title": s["title"], "started_at": s["started_at"], "score": s["score"]}
+                                  for s in store.role_sessions(role["id"])]}
+
+
+def find_role(store: Store, employer: str, title: str) -> dict[str, Any] | None:
+    c = store.company_named(employer)
+    if not c:
+        return None
+    roles = next((x["roles"] for x in store.companies() if x["id"] == c["id"]), [])
+    t = " ".join(title.split()).lower()
+    hit = next((r for r in roles if r["title"].lower() == t), None) or \
+        (lambda m: m[0] if len(m) == 1 else None)([r for r in roles if t and t in r["title"].lower()])
+    return store.role(hit["id"]) if hit else None
+
+
 def cmd_prepare(store: Store, a) -> dict[str, Any]:
     space = find_space(store, a.space)
     mode = a.mode or space["default_mode"]
     if mode not in MODES:
         raise CliError(f"Unknown mode {mode}. Modes: {', '.join(MODES)}.")
-    resource_ids = [r["id"] for r in store.resources(space["id"]) if r["use_by_default"]]
-    context, covr_app = (a.context or "").strip(), None
-    if a.covr_application:
+    role = None
+    if a.role_id:
+        role = store.role(a.role_id)
+        if not role:
+            raise CliError(f"No interview {a.role_id}. See `questioner interviews`.")
+    elif a.employer or a.role:
+        if not (a.employer and a.role):
+            raise CliError("Give both --employer and --role (or --role-id).")
+        role = find_role(store, a.employer, a.role)
+        if role is None:
+            try:
+                role = interviews.create_role(store, a.employer, a.role, (a.context or "").strip())
+            except interviews.InterviewError as e:
+                raise CliError(str(e)) from e
+    elif a.covr_application and space.get("key") == "interview":
         try:
-            imp = actions.import_covr_application(store, covr_link(store), space, a.covr_application)
+            role = actions.role_from_covr(store, covr_link(store), a.covr_application)
+        except (covr.CovrError, actions.ActionError) as e:
+            raise CliError(str(e)) from e
+    if role and space.get("key") != "interview":
+        raise CliError("Companies and roles belong to Interview prep: use --space interview.")
+    role_id = role["id"] if role else None
+    pool = (lambda: store.role_resources(role_id)) if role_id else (lambda: store.resources(space["id"]))
+    resource_ids = [r["id"] for r in pool() if r["use_by_default"]]
+    context, covr_app = (a.context or "").strip(), None
+    if a.covr_application and not (role and role.get("covr_application_id") == a.covr_application):
+        try:
+            imp = actions.import_covr_application(store, covr_link(store), space, a.covr_application, role_id)
         except covr.CovrError as e:
             raise CliError(str(e)) from e
         resource_ids += [r["id"] for r in imp["resources"] if r["id"] not in resource_ids]
-        context = context or imp["context"]
-        covr_app = imp["application"]
+        context = context or ("" if role else imp["context"])
+        covr_app = {"id": imp["application"]["id"], "label": imp["application"]["label"]}
+    elif role and role.get("covr_application_id"):
+        covr_app = {"id": role["covr_application_id"], "label": role.get("covr_label") or ""}
     company = None
     if a.company:
         link = informant_link(store)
@@ -181,7 +244,7 @@ def cmd_prepare(store: Store, a) -> dict[str, Any]:
             raise CliError(str(e)) from e
         if not profile:
             raise CliError("The Informant's saved profile for that company couldn't be read.")
-        added = actions.add_company_research(store, space, profile)
+        added = actions.add_company_research(store, space, profile, role_id)
         if added["resource"]["id"] not in resource_ids:
             resource_ids.append(added["resource"]["id"])
         company = added["company"]
@@ -189,18 +252,21 @@ def cmd_prepare(store: Store, a) -> dict[str, Any]:
     length = a.length or (15 if counts == "minutes" else 6)
     setup = {"focus": a.focus or [], "resource_ids": resource_ids, "context": context[:2000], "length": length,
              "difficulty": a.difficulty, "feedback": "as_you_go",
-             "covr_application_id": covr_app["id"] if covr_app else None, "covr_label": covr_app["label"] if covr_app else ""}
+             "covr_application_id": covr_app["id"] if covr_app else None, "covr_label": covr_app["label"] if covr_app else "",
+             "role_id": role_id, "use_prep": not a.no_prep}
     try:
         s = actions.create_session(store, space, mode, setup)
     except actions.ActionError as e:
         raise CliError(str(e)) from e
     if not a.no_open:
         store.set_meta("open_session", s["id"])
-    used = [r["title"] for r in store.resources(space["id"]) if r["id"] in s["setup"]["resource_ids"]]
-    return {"session": {"id": s["id"], "title": s["title"], "space": space["name"], "mode": mode, "context": context,
-                        "focus": s["setup"]["focus"], "length": length, "counts": counts, "difficulty": a.difficulty,
-                        "resources": used, "covr_application": covr_app,
-                        "company": company},
+    used = [r["title"] for r in store.resources_by_ids(s["setup"]["resource_ids"])]
+    return {"session": {"id": s["id"], "title": s["title"], "space": space["name"], "mode": mode,
+                        "context": s["setup"].get("context", ""), "focus": s["setup"]["focus"], "length": length,
+                        "counts": counts, "difficulty": a.difficulty, "resources": used, "covr_application": covr_app,
+                        "company": company,
+                        "interview": {"role_id": role["id"], "company": role["company"], "role": role["title"],
+                                      "prepared_questions": len(s["setup"].get("prep") or [])} if role else None},
             "opens_in_app": not a.no_open,
             "view": f"session:{s['id']}"}
 
@@ -245,6 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--space")
     sub.add_parser("covr-applications", parents=[common])
     sub.add_parser("companies", parents=[common])
+    sub.add_parser("interviews", parents=[common])
+    p = sub.add_parser("prep", parents=[common])
+    p.add_argument("id", type=int)
     p = sub.add_parser("prepare", parents=[common])
     p.add_argument("--space", required=True)
     p.add_argument("--mode", choices=list(MODES))
@@ -252,6 +321,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--focus", action="append")
     p.add_argument("--covr-application", type=int)
     p.add_argument("--company", help="a company The Informant has researched: number or name")
+    p.add_argument("--role-id", type=int, help="a saved interview (questioner interviews)")
+    p.add_argument("--employer", help="the company the interview is with (found or created)")
+    p.add_argument("--role", help="the job title (found or created at --employer)")
+    p.add_argument("--no-prep", action="store_true", help="don't bring the role's prepared questions")
     p.add_argument("--length", type=int, choices=range(1, 61), metavar="N")
     p.add_argument("--difficulty", choices=["gentle", "realistic", "tough"], default="realistic")
     p.add_argument("--no-open", action="store_true", help="don't ask the app to open it")
@@ -263,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"spaces": cmd_spaces, "sessions": cmd_sessions, "report": cmd_report, "progress": cmd_progress,
             "transcript": cmd_transcript, "search": cmd_search,
-            "covr-applications": cmd_covr_applications, "companies": cmd_companies, "prepare": cmd_prepare}
+            "covr-applications": cmd_covr_applications, "companies": cmd_companies, "interviews": cmd_interviews, "prep": cmd_prep, "prepare": cmd_prepare}
 
 
 def run(argv: list[str], db: Path | None = None) -> dict[str, Any]:

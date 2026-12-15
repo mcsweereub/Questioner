@@ -27,7 +27,27 @@ interviewer, peer, tutor or panel, and you get a report at the end.
 
   It also updates the space's memory.
 
-**Covr** (cover letters): in an interview space, **Start from a Covr application** turns that application's job
+**Interview prep** has its own screen. Each company you interview with has a tab, and each role there a
+sub-tab. A role is a saved interview you come back to, in three steps:
+1. **Details and resources**: the stage and format, plus the role's own resources (titled; paste, upload,
+   a Covr application or The Informant's company research). ★ marks a resource as generally useful (your
+   CV, say). **From another interview…** searches every interview's resources (by title, company, role or
+   the words inside, generally useful first) and copies one in. Generally useful ones are offered when you
+   create the next interview.
+2. **Likely questions**: Claude (Opus, about 40 s) lists the 15 questions this interview is most likely to
+   ask, grouped (motivation, experience, behavioural, technical, company and role, curveball), each with why
+   it's likely. Under each you write bullet-point answers (saved as you type). Add your own questions or ask
+   for more. Your answers go to Orpheus Notes (topic "Interview prep: Role at Company", folder Interviews)
+   when you start practising, or with **Save to Notes**. A changed answer is added again marked "(updated)",
+   because Notes only accepts additions.
+3. **Practise**: the interviewer works some of your prepared questions in among its own, and the report says
+   whether you used your points. Every practice interview for the role is listed there with its score.
+
+Creating the same role at the same company again opens the existing one. Past sessions from before
+interviews were filed by company can be filed under a role from the bottom of the screen. Other spaces keep
+the usual setup screen.
+
+**Covr** (cover letters): in Interview prep, **Start from a Covr application** (when creating an interview) turns that application's job
 advert, company research and CV into resources, so the mock interview is for that job. After the report,
 **Send to Covr** shows each answer three ways: what you said, Claude's tidied version (nothing added, no
 placeholders; words that aren't in what you said are highlighted), and your version to edit. You then pick

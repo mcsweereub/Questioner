@@ -21,10 +21,18 @@ Every command prints one JSON object. If `ok` is false, `error.message` says why
 1. **Find the space**: `Q spaces`. It lists each space's key (`interview`, `development`, `design`,
    `hydroponics`, `marketing`, `business`, or the user's own), its modes, focus areas and the question
    its setup asks (`context_label`). Skip this if you already listed the spaces in this conversation.
-2. **For a job interview, look for the job in Covr** (the user's cover-letter app): `Q covr-applications`.
-   If the job they named is there, pass its id as `--covr-application ID`. The job advert, company research
-   and CV then become the session's material, and the role becomes its context. If it isn't there, put
-   the role and company in `--context`. If Covr isn't available, just use `--context`.
+2. **For a job interview, find the saved interview**: Interview prep is organised by company and role, and
+   each role keeps its own material, likely questions with the user's bullet-point answers, and all its
+   practice sessions. `Q interviews` lists them (`role_id`, company, role, prep progress).
+   - If the company and role are there, use `--space interview --role-id ID`. Its details, resources and
+     prepared questions come with it (add `--no-prep` only if the user asks to skip them).
+   - If not, look for the job in Covr (the user's cover-letter app): `Q covr-applications`. If it's there,
+     use `--space interview --covr-application ID`: it becomes a new company and role with the job advert,
+     company research and CV as its material.
+   - Otherwise use `--employer NAME --role TITLE` (found, or created as a new interview) and put anything
+     else they told you (stage, format) in `--context`.
+   - The app's prep step (likely questions, where the user writes bullet-point answers) happens in the app.
+     If the user hasn't prepared yet (`answered` is 0), mention they can do that first on the role's page.
    **Company research from The Informant** (the user's company research app): `Q companies` lists the
    companies it has researched. If the company is there, add `--company NUMBER` (or a distinctive part of
    its name). Its profile (what they do, products, history, recent news) becomes session material, so the
@@ -42,9 +50,10 @@ Every command prints one JSON object. If `ok` is false, `error.message` says why
    Leave the mode out to use the space's default.
 4. **Prepare it**:
    ```
-   Q prepare --space interview --covr-application 3 --focus "Behavioural (STAR)" --difficulty tough
-   Q prepare --space interview --context "Senior designer at Figma, final round"
-   Q prepare --space interview --context "Junior Python developer at Monzo" --company 09446231
+   Q prepare --space interview --role-id 4 --difficulty tough
+   Q prepare --space interview --covr-application 3 --focus "Behavioural (STAR)"
+   Q prepare --space interview --employer Figma --role "Senior designer" --context "Final round"
+   Q prepare --space interview --employer Monzo --role "Junior Python developer" --company 09446231
    Q prepare --space business --mode discussion --company greggs --context "Their growth strategy"
    Q prepare --space hydroponics --mode quiz --focus "Nutrients" --length 8
    ```
@@ -65,6 +74,9 @@ Every command prints one JSON object. If `ok` is false, `error.message` says why
   or two sessions.
 - "What should I work on?": `Q progress --space S`, then `latest.improvements` and `latest.next_steps`.
 - One session in detail: `Q sessions --space S` for the ids, then `Q report ID`.
+- Their interview prep ("what did I prepare for Monzo?", "help me improve my answer to why Monzo"):
+  `Q interviews`, then `Q prep ROLE_ID` for the likely questions and their bullet points. Help from their
+  bullets; don't invent experience they didn't write down.
 - What they actually said: `Q transcript ID` (every turn with its number, time and, for their answers, word
   count and seconds before they started). Quote their words exactly and give the turn number.
 - Finding a session by what was said ("the interview where I talked about the habit tracker"):

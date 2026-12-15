@@ -14,7 +14,7 @@ export function SessionList({ sessions, shell }: { sessions: SessionRow[]; shell
           <span className="qst-grow qst-session-main">
             <strong>{s.title}</strong>
             <span className="qst-muted qst-small">
-              {s.space_name} · {MODE_NAMES[s.mode]} · {dateTime(s.started_at)} · {s.answers} answer{s.answers === 1 ? "" : "s"}
+              {s.company && !s.title.includes(s.company) ? `${s.company} · ${s.role_title}` : s.space_name} · {MODE_NAMES[s.mode]} · {dateTime(s.started_at)} · {s.answers} answer{s.answers === 1 ? "" : "s"}
             </span>
           </span>
           {s.status === "live" ? (

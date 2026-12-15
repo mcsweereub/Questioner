@@ -19,10 +19,10 @@ MIN_ANSWERS = 1
 
 
 def session_resources(store: Store, session: dict[str, Any]) -> list[dict[str, Any]]:
-    ids = set((session.get("setup") or {}).get("resource_ids") or [])
+    ids = list((session.get("setup") or {}).get("resource_ids") or [])
     if not session.get("space_id") or not ids:
         return []
-    return [r for r in store.resources(session["space_id"]) if r["id"] in ids]
+    return [r for r in store.resources_by_ids(ids) if r["space_id"] == session["space_id"]]
 
 
 def build(store: Store, complete, session_id: int, job: Job | None = None) -> dict[str, Any]:

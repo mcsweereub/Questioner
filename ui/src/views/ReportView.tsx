@@ -65,7 +65,8 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
     if (!window.confirm("Delete this session, its transcript and report?")) return;
     await api.deleteSession(sessionId);
     shell.changed();
-    shell.go(session.space_id ? "setup" : "home", session.space_id ?? undefined);
+    if (session.role_id) shell.go("interviews", session.role_id);
+    else shell.go(session.space_id ? "setup" : "home", session.space_id ?? undefined);
   };
 
   return (
@@ -74,7 +75,14 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
         title={session.title}
         sub={
           <>
-            {session.space_name} · {MODE_NAMES[session.mode]} · {dateTime(session.started_at)}
+            {session.role_id ? (
+              <button className="qst-link" onClick={() => shell.go("interviews", session.role_id ?? undefined)}>
+                {session.space_name}
+              </button>
+            ) : (
+              session.space_name
+            )}{" "}
+            · {MODE_NAMES[session.mode]} · {dateTime(session.started_at)}
             {session.setup.context ? ` · ${session.setup.context}` : ""}
           </>
         }
@@ -231,7 +239,11 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
 
       <div className="qst-row qst-mt">
         <button onClick={reopen}>Carry on talking</button>
-        {space && <button onClick={() => shell.go("setup", space.id)}>New session in {space.name}</button>}
+        {session.role_id ? (
+          <button onClick={() => shell.go("interviews", session.role_id ?? undefined)}>Back to this interview's prep</button>
+        ) : (
+          space && <button onClick={() => shell.go("setup", space.id)}>New session in {space.name}</button>
+        )}
         {rep && (
           <button className="qst-quiet" onClick={regenerate} disabled={!!job}>
             {job ? <Spinner /> : null} Rewrite report

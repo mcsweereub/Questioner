@@ -15,6 +15,12 @@
   sent twice. A session's `covr_draft` (JSON) holds Claude's suggested versions for the review screen.
 - session_questions: the user's questions about a finished session and Claude's answers (with quotes).
 - notes_exports: what was saved to MyHub Notes (a topic segment, or the whole session as segment NULL).
+- companies / roles: Interview prep is organised by company, with one role per job applied for there
+  (a role keeps its details, its own resources, its likely questions and its practice sessions).
+  Resources with a role_id belong to that role; role_id NULL = the space's own. `general` marks a
+  resource as generally useful (found first when adding from the library).
+- prep_questions: a role's likely interview questions (Claude's or yours) with your bullet-point answers;
+  `notes_hash` is the hash of the bullets last sent to Orpheus Notes.
 - meta: the revision counter, and `open_session` (a session the CLI asked the UI to open).
 
 One connection shared across threads behind a lock. Every write bumps a revision counter; the UI
@@ -84,6 +90,42 @@ CREATE TABLE IF NOT EXISTS sessions (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_space ON sessions(space_id);
+CREATE TABLE IF NOT EXISTS companies (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  company_number TEXT NOT NULL DEFAULT '',   -- Companies House number (The Informant), if known
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS companies_name ON companies(name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS roles (
+  id INTEGER PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,                       -- the job title (Backend Engineer)
+  details TEXT NOT NULL DEFAULT '',          -- stage, format, who's interviewing: the practice context
+  setup TEXT NOT NULL DEFAULT '{}',          -- JSON: the last practice choices (mode, length, difficulty, focus)
+  covr_application_id INTEGER,               -- started from this Covr application
+  covr_label TEXT NOT NULL DEFAULT '',
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS roles_company ON roles(company_id);
+CREATE TABLE IF NOT EXISTS prep_questions (
+  id INTEGER PRIMARY KEY,
+  role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+  idx INTEGER NOT NULL,
+  question TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '',         -- Motivation, Experience, Behavioural, Technical...
+  why TEXT NOT NULL DEFAULT '',              -- why it's likely here (Claude's)
+  bullets TEXT NOT NULL DEFAULT '',          -- your bullet-point answer, one point per line
+  mine INTEGER NOT NULL DEFAULT 0,           -- you added it
+  notes_hash TEXT NOT NULL DEFAULT '',       -- the bullets last sent to Notes ('' = never)
+  notes_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS prep_role ON prep_questions(role_id);
 CREATE TABLE IF NOT EXISTS turns (
   id INTEGER PRIMARY KEY,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -218,6 +260,17 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
         if "covr_draft" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN covr_draft TEXT NOT NULL DEFAULT ''")
+        if "role_id" not in cols:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN role_id INTEGER")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(resources)")}
+        if "role_id" not in cols:
+            self.db.execute("ALTER TABLE resources ADD COLUMN role_id INTEGER REFERENCES roles(id) ON DELETE CASCADE")
+        if "general" not in cols:
+            self.db.execute("ALTER TABLE resources ADD COLUMN general INTEGER NOT NULL DEFAULT 0")
+            # What was in Interview prep before interviews had their own resources (a CV, notes) stays
+            # findable as generally useful.
+            self.db.execute("UPDATE resources SET general = 1 WHERE role_id IS NULL AND space_id IN "
+                            "(SELECT id FROM spaces WHERE key = 'interview')")
 
     def close(self) -> None:
         with self.lock:
@@ -285,7 +338,7 @@ class Store:
     def spaces(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
         sql = ("SELECT s.*, (SELECT COUNT(*) FROM sessions x WHERE x.space_id = s.id) AS session_count,"
                " (SELECT MAX(started_at) FROM sessions x WHERE x.space_id = s.id) AS last_session_at,"
-               " (SELECT COUNT(*) FROM resources r WHERE r.space_id = s.id) AS resource_count FROM spaces s")
+               " (SELECT COUNT(*) FROM resources r WHERE r.space_id = s.id AND r.role_id IS NULL) AS resource_count FROM spaces s")
         if not include_archived:
             sql += " WHERE s.archived = 0"
         sql += " ORDER BY s.archived, s.id"
@@ -331,24 +384,73 @@ class Store:
 
     # -- resources -----------------------------------------------------------------------------
     def resources(self, space_id: int) -> list[dict[str, Any]]:
+        """The space's own resources (not those belonging to an interview role)."""
         return [decode_resource(r) for r in self.all(
-            "SELECT * FROM resources WHERE space_id = ? ORDER BY id", (space_id,))]
+            "SELECT * FROM resources WHERE space_id = ? AND role_id IS NULL ORDER BY id", (space_id,))]
+
+    def role_resources(self, role_id: int) -> list[dict[str, Any]]:
+        return [decode_resource(r) for r in self.all(
+            "SELECT * FROM resources WHERE role_id = ? ORDER BY id", (role_id,))]
+
+    def resources_by_ids(self, ids: Iterable[int]) -> list[dict[str, Any]]:
+        ids = [int(i) for i in ids]
+        if not ids:
+            return []
+        rows = self.all(f"SELECT * FROM resources WHERE id IN ({', '.join('?' * len(ids))})", ids)
+        order = {i: n for n, i in enumerate(ids)}
+        return sorted((decode_resource(r) for r in rows), key=lambda r: order.get(r["id"], 0))
+
+    def library(self, space_id: int, query: str = "", exclude_role: int | None = None, limit: int = 40) -> list[dict[str, Any]]:
+        """Resources of a space (and of all its roles), for adding to another interview: generally useful
+        first, then newest. Every word of `query` must match the title, file name, company or role (or,
+        failing that, the text). Copies (same title and text, e.g. your CV in each interview) are listed
+        once, and none the role `exclude_role` already has."""
+        sql = ("SELECT r.id, r.space_id, r.role_id, r.title, r.filename, r.general, r.use_by_default, r.created_at,"
+               " r.updated_at, r.text, length(r.text) AS chars, substr(r.text, 1, 240) AS preview, ro.title AS role_title,"
+               " c.name AS company FROM resources r LEFT JOIN roles ro ON ro.id = r.role_id"
+               " LEFT JOIN companies c ON c.id = ro.company_id WHERE r.space_id = ?")
+        params: list[Any] = [space_id]
+        if exclude_role is not None:
+            sql += " AND (r.role_id IS NULL OR r.role_id <> ?)"
+            params.append(exclude_role)
+        for w in query.lower().split()[:8]:
+            like = f"%{w}%"
+            sql += (" AND (lower(r.title) LIKE ? OR lower(r.filename) LIKE ? OR lower(coalesce(c.name, '')) LIKE ?"
+                    " OR lower(coalesce(ro.title, '')) LIKE ? OR lower(r.text) LIKE ?)")
+            params += [like] * 5
+        sql += " ORDER BY r.general DESC, r.updated_at DESC, r.id DESC LIMIT ?"
+        params.append(limit * 5)
+        seen = {(r["title"], r["text"]) for r in self.role_resources(exclude_role)} if exclude_role else set()
+        out = []
+        for r in self.all(sql, params):
+            key = (r["title"], r.pop("text"))
+            if key in seen:
+                continue
+            seen.add(key)
+            r["general"], r["use_by_default"] = bool(r["general"]), bool(r["use_by_default"])
+            out.append(r)
+            if len(out) >= limit:
+                break
+        return out
 
     def resource(self, res_id: int) -> dict[str, Any] | None:
         r = self.one("SELECT * FROM resources WHERE id = ?", (res_id,))
         return decode_resource(r) if r else None
 
-    def add_resource(self, space_id: int, title: str, text: str, filename: str = "", use_by_default: bool = True) -> dict[str, Any]:
+    def add_resource(self, space_id: int, title: str, text: str, filename: str = "", use_by_default: bool = True,
+                     *, role_id: int | None = None, general: bool = False) -> dict[str, Any]:
         t = now()
-        rid = self.write("INSERT INTO resources(space_id, title, filename, text, use_by_default, created_at, updated_at) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (space_id, title or filename or "Untitled", filename, text,
-                                                          int(use_by_default), t, t))
+        rid = self.write("INSERT INTO resources(space_id, role_id, title, filename, text, use_by_default, general,"
+                         " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (space_id, role_id, title or filename or "Untitled", filename, text, int(use_by_default),
+                          int(general), t, t))
         return self.resource(rid)  # type: ignore[return-value]
 
     def update_resource(self, res_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
-        v = {k: values[k] for k in ("title", "text", "use_by_default") if k in values}
-        if "use_by_default" in v:
-            v["use_by_default"] = int(bool(v["use_by_default"]))
+        v = {k: values[k] for k in ("title", "text", "use_by_default", "general") if k in values}
+        for k in ("use_by_default", "general"):
+            if k in v:
+                v[k] = int(bool(v[k]))
         self._update("resources", res_id, v)
         return self.resource(res_id)
 
@@ -357,14 +459,25 @@ class Store:
 
     # -- sessions ------------------------------------------------------------------------------
     def sessions(self, space_id: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        return self._sessions("s.space_id = ?" if space_id is not None else "", [space_id] if space_id is not None else [], limit)
+
+    def role_sessions(self, role_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        return self._sessions("s.role_id = ?", [role_id], limit)
+
+    def unfiled_sessions(self, space_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        """Interview sessions not filed under a company and role (from before roles existed)."""
+        return self._sessions("s.space_id = ? AND s.role_id IS NULL", [space_id], limit)
+
+    def _sessions(self, where: str, params: list[Any], limit: int) -> list[dict[str, Any]]:
         sql = ("SELECT s.id, s.space_id, s.space_name, s.title, s.mode, s.status, s.started_at, s.ended_at,"
-               " s.report_error, s.setup, json_extract(CASE WHEN s.report <> '' THEN s.report END, '$.overall_score') AS score,"
+               " s.report_error, s.setup, s.role_id, ro.title AS role_title, c.name AS company,"
+               " json_extract(CASE WHEN s.report <> '' THEN s.report END, '$.overall_score') AS score,"
                " (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id AND t.speaker = 'you') AS answers,"
-               " sp.color AS color FROM sessions s LEFT JOIN spaces sp ON sp.id = s.space_id")
-        params: list[Any] = []
-        if space_id is not None:
-            sql += " WHERE s.space_id = ?"
-            params.append(space_id)
+               " sp.color AS color FROM sessions s LEFT JOIN spaces sp ON sp.id = s.space_id"
+               " LEFT JOIN roles ro ON ro.id = s.role_id LEFT JOIN companies c ON c.id = ro.company_id")
+        params = list(params)
+        if where:
+            sql += " WHERE " + where
         sql += " ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
         params.append(limit)
         out = []
@@ -378,11 +491,11 @@ class Store:
         return decode_session(r) if r else None
 
     def add_session(self, *, space: dict[str, Any], mode: str, setup: dict[str, Any], system: str,
-                    turn_model: str, title: str) -> dict[str, Any]:
+                    turn_model: str, title: str, role_id: int | None = None) -> dict[str, Any]:
         t = now()
         sid = self.write("INSERT INTO sessions(space_id, space_name, title, mode, setup, system, turn_model, status,"
-                         " started_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'live', ?, ?, ?)",
-                         (space["id"], space["name"], title, mode, json.dumps(setup), system, turn_model, t, t, t))
+                         " started_at, created_at, updated_at, role_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'live', ?, ?, ?, ?)",
+                         (space["id"], space["name"], title, mode, json.dumps(setup), system, turn_model, t, t, t, role_id))
         return self.session(sid)  # type: ignore[return-value]
 
     def update_session(self, session_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
@@ -395,6 +508,123 @@ class Store:
 
     def delete_session(self, session_id: int) -> None:
         self.write("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    # -- companies and roles (Interview prep) ---------------------------------------------------
+    def companies(self) -> list[dict[str, Any]]:
+        """Every company with its roles (and their counts), most recently active first."""
+        comps = {c["id"]: {**c, "roles": []} for c in self.all("SELECT * FROM companies")}
+        rows = self.all(
+            "SELECT ro.id, ro.company_id, ro.title, ro.details, ro.archived, ro.created_at, ro.updated_at,"
+            " (SELECT COUNT(*) FROM prep_questions q WHERE q.role_id = ro.id) AS questions,"
+            " (SELECT COUNT(*) FROM prep_questions q WHERE q.role_id = ro.id AND trim(q.bullets) <> '') AS answered,"
+            " (SELECT COUNT(*) FROM sessions s WHERE s.role_id = ro.id) AS sessions,"
+            " (SELECT MAX(s.started_at) FROM sessions s WHERE s.role_id = ro.id) AS last_session"
+            " FROM roles ro ORDER BY ro.id")
+        for r in rows:
+            r["active_at"] = max(x for x in (r["updated_at"], r["last_session"] or "") if x)
+            if r["company_id"] in comps:
+                comps[r["company_id"]]["roles"].append(r)
+        out = list(comps.values())
+        for c in out:
+            c["active_at"] = max([c["updated_at"], *(r["active_at"] for r in c["roles"])])
+        return sorted(out, key=lambda c: c["active_at"], reverse=True)
+
+    def company(self, company_id: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM companies WHERE id = ?", (company_id,))
+
+    def company_named(self, name: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM companies WHERE name = ? COLLATE NOCASE", (" ".join(name.split()),))
+
+    def add_company(self, name: str, company_number: str = "") -> dict[str, Any]:
+        name = " ".join(name.split())[:120]
+        found = self.company_named(name)
+        if found:
+            if company_number and not found["company_number"]:
+                self._update("companies", found["id"], {"company_number": company_number})
+            return self.company(found["id"])  # type: ignore[return-value]
+        t = now()
+        cid = self.write("INSERT INTO companies(name, company_number, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                         (name, company_number, t, t))
+        return self.company(cid)  # type: ignore[return-value]
+
+    def update_company(self, company_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        self._update("companies", company_id, {k: values[k] for k in ("name", "company_number") if k in values})
+        return self.company(company_id)
+
+    def delete_company(self, company_id: int) -> None:
+        for r in self.all("SELECT id FROM roles WHERE company_id = ?", (company_id,)):
+            self.delete_role(r["id"])
+        self.write("DELETE FROM companies WHERE id = ?", (company_id,))
+
+    def role(self, role_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT ro.*, c.name AS company, c.company_number FROM roles ro"
+                     " JOIN companies c ON c.id = ro.company_id WHERE ro.id = ?", (role_id,))
+        if r:
+            r["setup"] = _loads(r.get("setup"), {})
+            r["archived"] = bool(r["archived"])
+        return r
+
+    def role_named(self, company_id: int, title: str) -> dict[str, Any] | None:
+        r = self.one("SELECT id FROM roles WHERE company_id = ? AND title = ? COLLATE NOCASE",
+                     (company_id, " ".join(title.split())))
+        return self.role(r["id"]) if r else None
+
+    def add_role(self, company_id: int, title: str, details: str = "", *, covr_application_id: int | None = None,
+                 covr_label: str = "") -> dict[str, Any]:
+        t = now()
+        rid = self.write("INSERT INTO roles(company_id, title, details, covr_application_id, covr_label, created_at,"
+                         " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (company_id, " ".join(title.split())[:150], details, covr_application_id, covr_label, t, t))
+        self.write("UPDATE companies SET updated_at = ? WHERE id = ?", (now(), company_id))
+        return self.role(rid)  # type: ignore[return-value]
+
+    def update_role(self, role_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        v = {k: values[k] for k in ("title", "details", "setup", "covr_application_id", "covr_label", "archived")
+             if k in values}
+        if "setup" in v:
+            v["setup"] = json.dumps(v["setup"])
+        if "archived" in v:
+            v["archived"] = int(bool(v["archived"]))
+        self._update("roles", role_id, v)
+        return self.role(role_id)
+
+    def delete_role(self, role_id: int) -> None:
+        """The role, its resources and questions go; its practice sessions stay (unfiled)."""
+        with self.lock:
+            self.write("UPDATE sessions SET role_id = NULL WHERE role_id = ?", (role_id,))
+            self.write("DELETE FROM resources WHERE role_id = ?", (role_id,))
+            self.write("DELETE FROM roles WHERE id = ?", (role_id,))
+
+    # -- prep questions ------------------------------------------------------------------------
+    def prep_questions(self, role_id: int) -> list[dict[str, Any]]:
+        rows = self.all("SELECT * FROM prep_questions WHERE role_id = ? ORDER BY idx, id", (role_id,))
+        for r in rows:
+            r["mine"] = bool(r["mine"])
+        return rows
+
+    def prep_question(self, qid: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM prep_questions WHERE id = ?", (qid,))
+        if r:
+            r["mine"] = bool(r["mine"])
+        return r
+
+    def add_prep_question(self, role_id: int, question: str, *, category: str = "", why: str = "",
+                          mine: bool = False) -> dict[str, Any]:
+        t = now()
+        with self.lock:
+            r = self.one("SELECT COALESCE(MAX(idx), 0) + 1 AS n FROM prep_questions WHERE role_id = ?", (role_id,))
+            qid = self.write("INSERT INTO prep_questions(role_id, idx, question, category, why, mine, created_at,"
+                             " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (role_id, r["n"] if r else 1, question, category, why, int(mine), t, t))
+        return self.prep_question(qid)  # type: ignore[return-value]
+
+    def update_prep_question(self, qid: int, values: dict[str, Any]) -> dict[str, Any] | None:
+        self._update("prep_questions", qid,
+                     {k: values[k] for k in ("question", "category", "bullets", "notes_hash", "notes_at") if k in values})
+        return self.prep_question(qid)
+
+    def delete_prep_question(self, qid: int) -> None:
+        self.write("DELETE FROM prep_questions WHERE id = ?", (qid,))
 
     # -- turns ---------------------------------------------------------------------------------
     @staticmethod
@@ -502,6 +732,7 @@ def decode_space(r: dict[str, Any]) -> dict[str, Any]:
 def decode_resource(r: dict[str, Any]) -> dict[str, Any]:
     r = dict(r)
     r["use_by_default"] = bool(r.get("use_by_default"))
+    r["general"] = bool(r.get("general"))
     r["chars"] = len(r.get("text") or "")
     return r
 
