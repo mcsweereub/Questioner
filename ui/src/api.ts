@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Company, LibraryItem, NotesResult, PrepQuestion, RoleDetail, Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult } from "./types";
+import type { Company, LibraryItem, NotesResult, PrepQuestion, RoleDetail, Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult, CvSummary, ResourceKind } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -101,7 +101,7 @@ export function createApi(base: string, token?: string) {
       call<{ resource: Resource }>("POST", `/api/spaces/${spaceId}/resources`, { text, title, use_by_default }),
     uploadResource: async (spaceId: number, file: File, use_by_default = true) =>
       call<{ resource: Resource }>("POST", `/api/spaces/${spaceId}/resources/upload`, { filename: file.name, data_base64: await fileToBase64(file), use_by_default }),
-    updateResource: (id: number, r: { title?: string; text?: string; use_by_default?: boolean; general?: boolean }) => call<{ resource: Resource }>("PUT", `/api/resources/${id}`, r),
+    updateResource: (id: number, r: { title?: string; text?: string; use_by_default?: boolean; general?: boolean; kind?: ResourceKind }) => call<{ resource: Resource }>("PUT", `/api/resources/${id}`, r),
     deleteResource: (id: number) => call<{ ok: boolean }>("DELETE", `/api/resources/${id}`),
 
     sessions: (spaceId?: number) => get<{ sessions: SessionRow[] }>("/api/sessions", { space_id: spaceId }),
@@ -109,20 +109,23 @@ export function createApi(base: string, token?: string) {
       call<SessionDetail & { notes?: NotesResult }>("POST", "/api/sessions", body),
     fileSession: (id: number, role_id: number | null) => call<unknown>("POST", `/api/sessions/${id}/file`, { role_id }),
 
-    interviews: () => get<{ space_id: number; companies: Company[]; unfiled: SessionRow[] }>("/api/interviews"),
-    addRole: (body: { company?: string; title?: string; details?: string; copy_ids?: number[]; covr_application_id?: number | null }) =>
+    interviews: () => get<{ space_id: number; companies: Company[]; unfiled: SessionRow[]; cv: CvSummary | null }>("/api/interviews"),
+    addRole: (body: { company?: string; title?: string; details?: string; copy_ids?: number[]; covr_application_id?: number | null; with_cv?: boolean; file_session_id?: number | null }) =>
       call<RoleDetail>("POST", "/api/roles", body),
     role: (id: number) => get<RoleDetail>(`/api/roles/${id}`),
     updateRole: (id: number, body: { title?: string; details?: string }) => call<RoleDetail>("PUT", `/api/roles/${id}`, body),
     deleteRole: (id: number) => call<{ ok: boolean }>("DELETE", `/api/roles/${id}`),
     renameCompany: (id: number, name: string) => call<unknown>("PUT", `/api/companies/${id}`, { name }),
-    addRoleResource: (roleId: number, text: string, title = "") =>
-      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources`, { text, title }),
-    uploadRoleResource: async (roleId: number, file: File, title = "") =>
-      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/upload`, { filename: file.name, data_base64: await fileToBase64(file), title }),
-    copyResource: (roleId: number, resource_id: number) => call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/copy`, { resource_id }),
+    addRoleResource: (roleId: number, text: string, title = "", kind: ResourceKind = "") =>
+      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources`, { text, title, kind }),
+    uploadRoleResource: async (roleId: number, file: File, title = "", kind: ResourceKind = "") =>
+      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/upload`, { filename: file.name, data_base64: await fileToBase64(file), title, kind }),
+    copyResource: (roleId: number, resource_id: number, kind?: ResourceKind) =>
+      call<{ resource: Resource }>("POST", `/api/roles/${roleId}/resources/copy`, kind === undefined ? { resource_id } : { resource_id, kind }),
     library: (q: string, roleId?: number) => get<{ resources: LibraryItem[] }>("/api/library", { q, role_id: roleId }),
-    generateQuestions: (roleId: number) => call<JobRes>("POST", `/api/roles/${roleId}/questions/generate`),
+    /** replace: regenerate (unanswered suggestions are replaced); answered: what happens to answered ones. */
+    generateQuestions: (roleId: number, opts?: { replace: boolean; answered: "keep" | "save" | "remove" }) =>
+      call<JobRes>("POST", `/api/roles/${roleId}/questions/generate`, opts ?? {}),
     addPrep: (roleId: number, question: string) => call<{ question: PrepQuestion }>("POST", `/api/roles/${roleId}/questions`, { question }),
     updatePrep: (id: number, body: { question?: string; bullets?: string }) => call<{ question: PrepQuestion }>("PUT", `/api/prep/${id}`, body),
     deletePrep: (id: number) => call<{ ok: boolean }>("DELETE", `/api/prep/${id}`),

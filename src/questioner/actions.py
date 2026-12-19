@@ -62,27 +62,31 @@ def import_covr_application(store: Store, link: covr.Covr, space: dict[str, Any]
     a, cv = data.get("application") or {}, data.get("cv") or {}
     role, company = (a.get("role") or "").strip(), (a.get("company") or "").strip()
     label = " at ".join(x for x in (role, company) if x) or f"Covr application {app_id}"
-    wanted = [(f"Job advert: {label}", a.get("jd") or ""),
-              (f"Company research: {company or label}", a.get("company_brief") or ""),
-              (f"CV: {cv.get('title') or 'from Covr'}", cv.get("text") or "")]
+    wanted = [(f"Job advert: {label}", a.get("jd") or "", ""),
+              (f"Company research: {company or label}", a.get("company_brief") or "", ""),
+              (f"CV: {cv.get('title') or 'from Covr'}", cv.get("text") or "", "cv")]
     existing = {r["title"]: r for r in (store.role_resources(role_id) if role_id else store.resources(space["id"]))}
     out = []
-    for title, text in wanted:
+    for title, text, kind in wanted:
         text = text.strip()[:200_000]
         if not text:
             continue
         title = title[:200]
-        if title in existing:
+        if kind == "cv" and role_id:  # the CV the application was sent with becomes the interview's CV
+            cv_now = interviews.role_cv(store, role_id)
+            out.append(cv_now if cv_now and cv_now["text"] == text
+                       else interviews.set_cv(store, role_id, title=title, text=text, filename="Covr"))
+        elif title in existing:
             out.append(store.update_resource(existing[title]["id"], {"text": text}))
         else:
-            out.append(store.add_resource(space["id"], title, text, filename="Covr", role_id=role_id))
+            out.append(store.add_resource(space["id"], title, text, filename="Covr", role_id=role_id, kind=kind))
     context = label + (f", {a['location'].strip()}" if (a.get("location") or "").strip() else "")
     return {"resources": out, "context": context,
             "application": {"id": app_id, "label": label, "company": company, "role": role}}
 
 
 def role_from_covr(store: Store, link: covr.Covr, app_id: int, details: str = "",
-                   copy_ids: list[int] | None = None) -> dict[str, Any]:
+                   copy_ids: list[int] | None = None, *, with_cv: bool = True) -> dict[str, Any]:
     """A company and role made from a Covr application, with its advert, research and CV as resources."""
     space = interviews.interview_space(store)
     if not space:
@@ -97,7 +101,8 @@ def role_from_covr(store: Store, link: covr.Covr, app_id: int, details: str = ""
         raise ActionError("That Covr application has no company or role yet: fill them in in Covr first.")
     where = (a.get("location") or "").strip()
     role = interviews.create_role(store, company, title, details or (f"Based in {where}." if where else ""),
-                                  covr_application_id=app_id, covr_label=f"{title} at {company}", copy_ids=copy_ids)
+                                  covr_application_id=app_id, covr_label=f"{title} at {company}", copy_ids=copy_ids,
+                                  with_cv=with_cv)
     import_covr_application(store, link, space, app_id, role_id=role["id"])
     return store.role(role["id"])  # type: ignore[return-value]
 

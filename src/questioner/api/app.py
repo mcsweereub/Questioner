@@ -120,10 +120,14 @@ class DraftIn(Strict):
     description: str = Field(min_length=3, max_length=500)
 
 
+ResourceKind = Literal["", "cv"]
+
+
 class ResourceIn(Strict):
     title: str = Field(default="", max_length=200)
     text: str = Field(min_length=1, max_length=200_000)
     use_by_default: bool = True
+    kind: ResourceKind = ""  # "cv": this interview's CV (replaces the one it had)
 
 
 class ResourcePatch(Strict):
@@ -131,6 +135,7 @@ class ResourcePatch(Strict):
     text: str | None = Field(default=None, min_length=1, max_length=200_000)
     use_by_default: bool | None = None
     general: bool | None = None  # generally useful: found first in the library
+    kind: ResourceKind | None = None
 
 
 class RoleIn(Strict):
@@ -139,6 +144,8 @@ class RoleIn(Strict):
     details: str = Field(default="", max_length=4000)
     copy_ids: list[int] = Field(default_factory=list, max_length=30)  # library resources to copy in
     covr_application_id: int | None = Field(default=None, ge=1)     # make it from a Covr application
+    with_cv: bool = True  # start with your latest CV
+    file_session_id: int | None = Field(default=None, ge=1)          # file this practice session under it
 
 
 class RolePatch(Strict):
@@ -153,6 +160,12 @@ class CompanyPatch(Strict):
 
 class CopyIn(Strict):
     resource_id: int
+    kind: ResourceKind | None = None  # None: as the original
+
+
+class GenerateIn(Strict):
+    replace: bool = False  # regenerate: replace the questions you haven't answered
+    answered: Literal["keep", "save", "remove"] = "keep"  # what regenerating does with answered ones
 
 
 class PrepIn(Strict):
@@ -173,6 +186,7 @@ class FileIn(Strict):
     data_base64: str = Field(min_length=1, max_length=21_000_000)
     title: str = Field(default="", max_length=200)
     use_by_default: bool = True
+    kind: ResourceKind = ""
 
 
 class SessionIn(Strict):
@@ -576,8 +590,11 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.put("/api/resources/{res_id}")
     def put_resource(res_id: int, body: ResourcePatch) -> dict[str, Any]:
-        resource_or_404(res_id)
-        return {"resource": store.update_resource(res_id, body.model_dump(exclude_none=True))}
+        res = resource_or_404(res_id)
+        v = body.model_dump(exclude_none=True)
+        if v.get("kind") == "cv" and res.get("role_id"):
+            interviews.set_cv(store, res["role_id"], resource_id=res_id)  # an interview has one CV
+        return {"resource": store.update_resource(res_id, v)}
 
     @app.delete("/api/resources/{res_id}")
     def delete_resource(res_id: int) -> dict[str, Any]:
@@ -636,7 +653,14 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     def role_detail(role_id: int) -> dict[str, Any]:
         role = role_or_404(role_id)
         notes_on = notes.inbox() is not None
-        return {"role": role, "resources": store.role_resources(role_id), "questions": store.prep_questions(role_id),
+        questions = store.prep_questions(role_id)
+        cv = interviews.role_cv(store, role_id)
+        return {"role": role, "resources": store.role_resources(role_id), "questions": questions,
+                "cv": interviews.cv_summary(cv),
+                # The CV to offer when this interview has none: your latest, from another interview.
+                "latest_cv": None if cv else interviews.cv_summary(
+                    interviews.latest_cv(store, iv_space()["id"], not_role=role_id)),
+                "stale": interviews.questions_stale(store, role_id, questions),
                 "sessions": store.role_sessions(role_id), "generating": role_id in generating,
                 "notes": {"available": notes_on, "topic": interviews.notes_topic(role),
                           "pending": len(interviews.pending_notes(store, role_id)),
@@ -647,7 +671,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.get("/api/interviews")
     def list_interviews() -> dict[str, Any]:
         space = iv_space()
-        return {"space_id": space["id"], "companies": store.companies(), "unfiled": store.unfiled_sessions(space["id"])}
+        return {"space_id": space["id"], "companies": store.companies(), "unfiled": store.unfiled_sessions(space["id"]),
+                "cv": interviews.cv_summary(interviews.latest_cv(store, space["id"]))}
 
     @app.post("/api/roles")
     def add_role(body: RoleIn) -> dict[str, Any]:
@@ -656,11 +681,14 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         try:
             if body.covr_application_id:
                 role = covr_call(actions.role_from_covr, store, cv_link, body.covr_application_id, body.details,
-                                 body.copy_ids)
+                                 body.copy_ids, with_cv=body.with_cv)
             else:
-                role = interviews.create_role(store, body.company, body.title, body.details, copy_ids=body.copy_ids)
+                role = interviews.create_role(store, body.company, body.title, body.details, copy_ids=body.copy_ids,
+                                              with_cv=body.with_cv)
         except (actions.ActionError, interviews.InterviewError) as e:
             raise HTTPException(422, str(e)) from e
+        if body.file_session_id and store.session(body.file_session_id):
+            store.update_session(body.file_session_id, {"role_id": role["id"]})
         return role_detail(role["id"])
 
     @app.get("/api/roles/{role_id}")
@@ -695,6 +723,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     def add_role_resource(role_id: int, body: ResourceIn) -> dict[str, Any]:
         role_or_404(role_id)
         title = body.title.strip() or body.text.strip().splitlines()[0][:60]
+        if body.kind == "cv":
+            return {"resource": interviews.set_cv(store, role_id, title=body.title or "CV", text=body.text)}
         return {"resource": store.add_resource(iv_space()["id"], title, body.text.strip(),
                                                use_by_default=body.use_by_default, role_id=role_id)}
 
@@ -706,6 +736,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         except extract.ExtractError as e:
             raise HTTPException(422, str(e)) from e
         title = body.title.strip() or Path(body.filename).stem
+        if body.kind == "cv":
+            return {"resource": interviews.set_cv(store, role_id, title=title, text=text, filename=body.filename)}
         return {"resource": store.add_resource(iv_space()["id"], title, text, filename=body.filename,
                                                use_by_default=body.use_by_default, role_id=role_id)}
 
@@ -716,7 +748,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         res = resource_or_404(body.resource_id)
         if res["space_id"] != iv_space()["id"]:
             raise HTTPException(422, "Only Interview prep resources can be added here.")
-        return {"resource": interviews.copy_resource(store, res, role_id)}
+        return {"resource": interviews.copy_resource(store, res, role_id, kind=body.kind)}
 
     @app.get("/api/library")
     def library(q: str = "", role_id: int | None = None) -> dict[str, Any]:
@@ -725,16 +757,29 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         return {"resources": store.library(iv_space()["id"], q.strip()[:120], exclude_role=role_id)}
 
     @app.post("/api/roles/{role_id}/questions/generate")
-    def generate_questions(role_id: int) -> dict[str, Any]:
-        """Claude lists the likely questions (15 the first time, 8 more after that)."""
+    def generate_questions(role_id: int, body: GenerateIn | None = None) -> dict[str, Any]:
+        """Claude lists the likely questions (15 the first time, 8 more after that). With replace, the new list
+        replaces the questions you haven't answered; answered ones are kept, saved to Notes and removed, or
+        removed."""
         role_or_404(role_id)
+        body = body or GenerateIn()
         if role_id in generating:
             raise HTTPException(409, "Claude is already working on this interview's questions.")
+        plan = None
+        if body.replace:
+            if body.answered == "save":
+                try:
+                    sent = interviews.send_notes(store, role_id)
+                except OSError as e:
+                    raise HTTPException(502, f"Couldn't save to Notes, so nothing was removed: {e}") from e
+                if not sent["available"]:
+                    raise HTTPException(409, sent["reason"])
+            plan = interviews.replace_plan(store, role_id, body.answered)
         generating.add(role_id)
 
         def work(job: Job) -> dict[str, Any]:
             try:
-                return interviews.generate(store, complete_fn, role_id, job=job)
+                return interviews.generate(store, complete_fn, role_id, job=job, replace=plan)
             finally:
                 generating.discard(role_id)
 
@@ -933,9 +978,9 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         return {"ok": True}
 
     # -- Covr: start from an application, send answers to its memory --------------------------------
-    def covr_call(fn, *args):
+    def covr_call(fn, *args, **kwargs):
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except covr.CovrError as e:
             raise HTTPException(502, str(e)) from e
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
-import type { Company, CovrApplication, Job, LibraryItem, ModeKey, PrepQuestion, Resource, RoleDetail, SessionRow, Space } from "../types";
+import type { Company, CovrApplication, CvSummary, Job, LibraryItem, ModeKey, PrepQuestion, Resource, RoleDetail, SessionRow, Space } from "../types";
 import { AutoText, ErrorNote, FileButton, JobPanel, PageHead, Spinner, dateTime, slot, timeAgo } from "../ui";
 import { CompanyPanel } from "./CompanyPanel";
 import { SessionList } from "./HistoryView";
@@ -22,6 +22,8 @@ async function covrApplications(api: ReturnType<typeof useApi>): Promise<CovrApp
   }
 }
 const errText = (e: unknown) => String((e as Error)?.message ?? e);
+type RoleOption = { id: number; label: string };
+const CV_FILES = ".pdf,.docx,.txt,.md";
 const chars = (n: number) => (n < 1000 ? `${n} chars` : `${Math.round(n / 1000)}k chars`);
 
 /** Interview prep: a tab per company, a sub-tab per role there. Each role is a saved interview you come back
@@ -31,7 +33,8 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
   const [companies, setCompanies] = useState<Company[] | null>(null);
   const [unfiled, setUnfiled] = useState<SessionRow[]>([]);
   const [spaceId, setSpaceId] = useState<number | null>(null);
-  const [adding, setAdding] = useState<{ company: string } | null>(null);
+  const [adding, setAdding] = useState<{ company: string; forSession?: SessionRow } | null>(null);
+  const [cv, setCv] = useState<CvSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(
@@ -41,6 +44,7 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
           setCompanies(r.companies);
           setUnfiled(r.unfiled);
           setSpaceId(r.space_id);
+          setCv(r.cv);
         },
         (e) => setError(errText(e)),
       ),
@@ -51,6 +55,11 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
   }, [load, shell.version]);
 
   const roles = useMemo(() => (companies ?? []).flatMap((c) => c.roles.map((r) => ({ ...r, company: c.name }))), [companies]);
+  const roleOptions: RoleOption[] = useMemo(() => roles.map((r) => ({ id: r.id, label: `${r.company} · ${r.title}` })), [roles]);
+  const newFor = (s: SessionRow) => {
+    setAdding({ company: "", forSession: s });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
   const remembered = Number(localStorage.getItem(LAST_ROLE)) || null;
   const current = roles.find((r) => r.id === roleId) ?? roles.find((r) => r.id === remembered) ?? roles[0] ?? null;
   useEffect(() => {
@@ -110,8 +119,11 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
 
       {showNew ? (
         <NewInterview
+          key={adding?.forSession?.id ?? adding?.company ?? ""}
           companies={companies}
           company={adding?.company ?? ""}
+          forSession={adding?.forSession ?? null}
+          cv={cv}
           canCancel={roles.length > 0}
           onCancel={() => setAdding(null)}
           onCreated={(id) => {
@@ -127,6 +139,8 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
             shell={shell}
             space={space}
             roleId={current.id}
+            roles={roleOptions}
+            onNewFor={newFor}
             onDeleted={() => {
               localStorage.removeItem(LAST_ROLE);
               shell.changed();
@@ -136,13 +150,13 @@ export function InterviewsView({ shell, roleId }: { shell: Shell; roleId: number
         )
       )}
 
-      {unfiled.length > 0 && <Unfiled sessions={unfiled} companies={companies} shell={shell} onFiled={load} />}
+      {unfiled.length > 0 && <Unfiled sessions={unfiled} roles={roleOptions} shell={shell} onFiled={load} onNewFor={newFor} />}
     </div>
   );
 }
 
 // -- a new interview -------------------------------------------------------------------------------
-function NewInterview({ companies, company: initialCompany, canCancel, onCancel, onCreated }: { companies: Company[]; company: string; canCancel: boolean; onCancel: () => void; onCreated: (roleId: number) => void }) {
+function NewInterview({ companies, company: initialCompany, forSession, cv, canCancel, onCancel, onCreated }: { companies: Company[]; company: string; forSession: SessionRow | null; cv: CvSummary | null; canCancel: boolean; onCancel: () => void; onCreated: (roleId: number) => void }) {
   const api = useApi();
   const [company, setCompany] = useState(initialCompany);
   const [title, setTitle] = useState("");
@@ -151,17 +165,15 @@ function NewInterview({ companies, company: initialCompany, canCancel, onCancel,
   const [covrId, setCovrId] = useState<number | null>(null);
   const [general, setGeneral] = useState<LibraryItem[]>([]);
   const [copy, setCopy] = useState<number[]>([]);
+  const [withCv, setWithCv] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => setCompany(initialCompany), [initialCompany]);
   useEffect(() => {
     covrApplications(api).then(setCovrApps);
-    api.library("").then((r) => {
-      const g = r.resources.filter((x) => x.general);
-      setGeneral(g);
-      setCopy(g.map((x) => x.id));
-    }, () => undefined);
+    // Offered, not ticked: they may be about another company.
+    api.library("").then((r) => setGeneral(r.resources.filter((x) => x.general && x.kind !== "cv")), () => undefined);
   }, [api]);
 
   const pickCovr = (id: number | null) => {
@@ -176,7 +188,7 @@ function NewInterview({ companies, company: initialCompany, canCancel, onCancel,
     setBusy(true);
     setError(null);
     try {
-      const r = await api.addRole({ company, title, details, copy_ids: copy, covr_application_id: covrId });
+      const r = await api.addRole({ company, title, details, copy_ids: copy, covr_application_id: covrId, with_cv: withCv, file_session_id: forSession?.id ?? null });
       onCreated(r.role.id);
     } catch (e) {
       setError(errText(e));
@@ -186,7 +198,8 @@ function NewInterview({ companies, company: initialCompany, canCancel, onCancel,
 
   return (
     <section className="qst-card qst-new-interview">
-      <h2>{initialCompany ? `Another role at ${initialCompany}` : "A new interview"}</h2>
+      <h2>{forSession ? `A new interview for “${forSession.title}”` : initialCompany ? `Another role at ${initialCompany}` : "A new interview"}</h2>
+      {forSession && <p className="qst-muted qst-small">That practice session is filed under it once it's created.</p>}
       <ErrorNote error={error} onClose={() => setError(null)} />
       {covrApps.length > 0 && !initialCompany && (
         <label>
@@ -220,9 +233,23 @@ function NewInterview({ companies, company: initialCompany, canCancel, onCancel,
         Interview details (optional): the stage, the format, who you'll meet, anything you know
         <AutoText minRows={3} value={details} maxLength={4000} placeholder="e.g. First round, 45 minutes on video with the hiring manager. Mostly about my experience and why them." onChange={(e) => setDetails(e.target.value)} />
       </label>
+      <div className="qst-mt">
+        <span className="qst-label-text">Your CV</span>
+        {cv ? (
+          <label className="qst-check">
+            <input type="checkbox" checked={withCv} onChange={(e) => setWithCv(e.target.checked)} />
+            <span className="qst-grow">
+              Start with {cv.title} <span className="qst-muted qst-small">(your latest CV, {chars(cv.chars)})</span>
+            </span>
+          </label>
+        ) : (
+          <p className="qst-muted qst-small">You'll add it in the next step: Claude needs it to know your background.</p>
+        )}
+        {covrId !== null && <p className="qst-muted qst-small">The CV you sent with the Covr application is used for this interview.</p>}
+      </div>
       {general.length > 0 && (
         <div className="qst-mt">
-          <span className="qst-label-text">Bring your generally useful resources</span>
+          <span className="qst-label-text">Bring any of your generally useful resources?</span>
           <ul className="qst-plain-list">
             {general.map((g) => (
               <li key={g.id}>
@@ -254,7 +281,7 @@ function NewInterview({ companies, company: initialCompany, canCancel, onCancel,
 // -- one role --------------------------------------------------------------------------------------
 type Step = "details" | "prep" | "practise";
 
-function RolePanel({ shell, space, roleId, onDeleted }: { shell: Shell; space: Space; roleId: number; onDeleted: () => void }) {
+function RolePanel({ shell, space, roleId, roles, onNewFor, onDeleted }: { shell: Shell; space: Space; roleId: number; roles: RoleOption[]; onNewFor: (s: SessionRow) => void; onDeleted: () => void }) {
   const api = useApi();
   const [d, setD] = useState<RoleDetail | null>(null);
   const [step, setStep] = useState<Step | null>(null);
@@ -334,7 +361,7 @@ function RolePanel({ shell, space, roleId, onDeleted }: { shell: Shell; space: S
 
       <div className="qst-steps" role="tablist" aria-label="Steps">
         <button role="tab" aria-selected={step === "details"} className={step === "details" ? "on" : ""} onClick={() => setStep("details")}>
-          <span className="qst-step-n">1</span> Details and resources <span className="qst-muted">{d.resources.length || ""}</span>
+          <span className="qst-step-n">1</span> Details, CV and resources <span className="qst-muted">{d.cv ? d.resources.length || "" : "no CV yet"}</span>
         </button>
         <button role="tab" aria-selected={step === "prep"} className={step === "prep" ? "on" : ""} onClick={() => setStep("prep")}>
           <span className="qst-step-n">2</span> Likely questions{" "}
@@ -348,6 +375,7 @@ function RolePanel({ shell, space, roleId, onDeleted }: { shell: Shell; space: S
       {step === "details" && (
         <>
           <DetailsCard detail={d} onSaved={refresh} />
+          <CvCard detail={d} onChange={refresh} />
           <RoleResources space={space} detail={d} onChange={refresh} />
           <div className="qst-row">
             <span className="qst-push" />
@@ -357,8 +385,8 @@ function RolePanel({ shell, space, roleId, onDeleted }: { shell: Shell; space: S
           </div>
         </>
       )}
-      {step === "prep" && <PrepCard detail={d} onChange={refresh} onNext={() => setStep("practise")} />}
-      {step === "practise" && <PractiseCard shell={shell} space={space} detail={d} />}
+      {step === "prep" && <PrepCard detail={d} onChange={refresh} onNext={() => setStep("practise")} onDetails={() => setStep("details")} />}
+      {step === "practise" && <PractiseCard shell={shell} space={space} detail={d} roles={roles} onNewFor={onNewFor} onMoved={refresh} />}
     </div>
   );
 }
@@ -387,10 +415,116 @@ function DetailsCard({ detail, onSaved }: { detail: RoleDetail; onSaved: () => v
   );
 }
 
+// -- your CV ---------------------------------------------------------------------------------------
+/** This interview's CV: Claude reads it so the questions fit what you've really done. */
+function CvCard({ detail, onChange }: { detail: RoleDetail; onChange: () => void }) {
+  const api = useApi();
+  const { role, cv, latest_cv: latest } = detail;
+  const others = detail.resources.filter((r) => r.kind !== "cv");
+  const [changing, setChanging] = useState(false);
+  const [paste, setPaste] = useState<{ title: string; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const act = async (p: Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await p;
+      setChanging(false);
+      setPaste(null);
+      onChange();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const open = !cv || changing;
+
+  return (
+    <section className="qst-card qst-cv">
+      <div className="qst-row">
+        <h2 className="qst-grow">Your CV</h2>
+        {busy && <Spinner />}
+      </div>
+      <ErrorNote error={error} onClose={() => setError(null)} />
+      {cv ? (
+        <div className="qst-row qst-wrap">
+          <strong className="qst-grow">{cv.title}</strong>
+          <span className="qst-muted qst-small">
+            {chars(cv.chars)} · added {timeAgo(cv.updated_at)}
+          </span>
+          {!changing && (
+            <>
+              <button className="qst-small" onClick={() => setChanging(true)}>
+                Replace
+              </button>
+              <button className="qst-link qst-small" onClick={() => window.confirm(`Remove “${cv.title}” from this interview?`) && act(api.deleteResource(cv.id))}>
+                Remove
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        <p className="qst-banner qst-banner-info">No CV for this interview yet. Without it Claude doesn't know your background, so it can't ask about what you've really done (and may ask about a move you've already made).</p>
+      )}
+      <p className="qst-muted qst-small">Claude reads it for the likely questions and in the practice interview. New interviews start with your latest CV.</p>
+      {open && (
+        <>
+          <div className="qst-row qst-wrap qst-mt">
+            {latest && !cv && (
+              <button className="qst-primary qst-small" disabled={busy} title={`“${latest.title}”, ${chars(latest.chars)}`} onClick={() => act(api.copyResource(role.id, latest.id, "cv"))}>
+                Use your latest CV
+              </button>
+            )}
+            <FileButton className="qst-small" accept={CV_FILES} disabled={busy} onFile={(f) => act(api.uploadRoleResource(role.id, f, "", "cv"))}>
+              Upload your CV
+            </FileButton>
+            <button className="qst-small" onClick={() => setPaste({ title: "CV", text: "" })}>
+              Paste it
+            </button>
+            {others.length > 0 && (
+              <select className="qst-small-select" value="" aria-label="Use one of this interview's resources as your CV" onChange={(e) => e.target.value && act(api.updateResource(Number(e.target.value), { kind: "cv" }))}>
+                <option value="">It's one of the resources below…</option>
+                {others.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            {changing && (
+              <button className="qst-small qst-quiet" onClick={() => (setChanging(false), setPaste(null))}>
+                Cancel
+              </button>
+            )}
+          </div>
+          {paste && (
+            <div className="qst-mt">
+              <input value={paste.title} maxLength={200} aria-label="Title" onChange={(e) => setPaste({ ...paste, title: e.target.value })} />
+              <AutoText minRows={6} value={paste.text} autoFocus placeholder="Paste your CV…" onChange={(e) => setPaste({ ...paste, text: e.target.value })} />
+              <div className="qst-row qst-mt">
+                <button className="qst-small" disabled={busy || !paste.text.trim()} onClick={() => act(api.addRoleResource(role.id, paste.text, paste.title, "cv"))}>
+                  Save CV
+                </button>
+                <button className="qst-small qst-quiet" onClick={() => setPaste(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 // -- resources -------------------------------------------------------------------------------------
 function RoleResources({ space, detail, onChange }: { space: Space; detail: RoleDetail; onChange: () => void }) {
   const api = useApi();
-  const { role, resources } = detail;
+  const { role } = detail;
+  const resources = detail.resources.filter((r) => r.kind !== "cv");
   const [paste, setPaste] = useState<{ title: string; text: string } | null>(null);
   const [library, setLibrary] = useState(false);
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
@@ -421,7 +555,7 @@ function RoleResources({ space, detail, onChange }: { space: Space; detail: Role
   return (
     <section className="qst-card">
       <h2>Resources for this interview</h2>
-      <p className="qst-muted qst-small">The job advert, company research, your CV, notes. Claude uses the ticked ones for the likely questions and the practice interview. ★ marks a resource as generally useful, so it's easy to find for your next interview.</p>
+      <p className="qst-muted qst-small">The job advert, company research, notes from the recruiter. Claude uses the ticked ones for the likely questions and the practice interview. ★ marks a resource as generally useful, so it's easy to find for your next interview.</p>
       <ErrorNote error={error} onClose={() => setError(null)} />
       {resources.length === 0 && <p className="qst-muted">None yet. Start with the job advert.</p>}
       <ul className="qst-plain-list qst-role-res">
@@ -536,6 +670,7 @@ function LibraryPicker({ roleId, onAdded }: { roleId: number; onAdded: () => voi
               <span>
                 <strong>
                   {r.general ? "★ " : ""}
+                  {r.kind === "cv" ? "CV: " : ""}
                   {r.title}
                 </strong>
                 <span className="qst-muted qst-small">
@@ -558,10 +693,11 @@ function LibraryPicker({ roleId, onAdded }: { roleId: number; onAdded: () => voi
 }
 
 // -- likely questions and your bullet answers --------------------------------------------------------
-function PrepCard({ detail, onChange, onNext }: { detail: RoleDetail; onChange: () => void; onNext: () => void }) {
+function PrepCard({ detail, onChange, onNext, onDetails }: { detail: RoleDetail; onChange: () => void; onNext: () => void; onDetails: () => void }) {
   const api = useApi();
   const { role, questions, notes } = detail;
   const [job, setJob] = useState<Job | null>(null);
+  const [choosing, setChoosing] = useState(false);
   const [own, setOwn] = useState("");
   const [notesMsg, setNotesMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -571,14 +707,32 @@ function PrepCard({ detail, onChange, onNext }: { detail: RoleDetail; onChange: 
     return cats.map((c) => ({ c, qs: questions.filter((q) => (q.category || "Your questions") === c) })).filter((g) => g.qs.length);
   }, [questions]);
 
-  const generate = async () => {
+  const generate = async (answeredGo?: "keep" | "save" | "remove") => {
     setError(null);
+    setChoosing(false);
     try {
-      setJob((await api.generateQuestions(role.id)).job);
+      setJob((await api.generateQuestions(role.id, answeredGo ? { replace: true, answered: answeredGo } : undefined)).job);
     } catch (e) {
       setError(errText(e));
     }
   };
+  /** Regenerate: unanswered suggestions are replaced; you choose what happens to answered ones. */
+  const regenerate = () => (answered ? setChoosing(true) : generate("keep"));
+  const removeAnswered = () => {
+    const unsaved = notes.available ? notes.pending : answered;
+    if (unsaved && !window.confirm(`${unsaved} of your answers ${unsaved === 1 ? "isn't" : "aren't"} in Orpheus Notes and will be lost. Remove them anyway?`)) return;
+    generate("remove");
+  };
+  const useLatestCv = async () => {
+    if (!detail.latest_cv) return;
+    try {
+      await api.copyResource(role.id, detail.latest_cv.id, "cv");
+      onChange();
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+  const busy = !!job || detail.generating;
   const addOwn = async () => {
     if (own.trim().length < 3) return;
     try {
@@ -605,15 +759,71 @@ function PrepCard({ detail, onChange, onNext }: { detail: RoleDetail; onChange: 
       <div className="qst-row qst-wrap">
         <h2 className="qst-grow">Likely questions</h2>
         {questions.length > 0 && (
-          <span className="qst-muted qst-small">
-            {answered} of {questions.length} answered
-          </span>
+          <>
+            <span className="qst-muted qst-small">
+              {answered} of {questions.length} answered
+            </span>
+            <button className="qst-small" disabled={busy || choosing} onClick={regenerate}>
+              Regenerate
+            </button>
+          </>
         )}
       </div>
       <p className="qst-muted qst-small">
-        The questions this interview is most likely to ask, from the role, its details and resources. Under each, write a few bullet points: the facts, the story (situation, what you did, the result), the numbers. One point per line. When you practise, the interviewer asks some of these, and the report says whether you used your points.
+        The questions this interview is most likely to ask, from the role, its details, your CV and the resources. Under each, write a few bullet points: the facts, the story (situation, what you did, the result), the numbers. One point per line. When you practise, the interviewer asks some of these, and the report says whether you used your points.
       </p>
       <ErrorNote error={error} onClose={() => setError(null)} />
+      {detail.cv ? (
+        <p className="qst-muted qst-small">
+          Using your CV (“{detail.cv.title}”).{" "}
+          <button className="qst-link qst-small" onClick={onDetails}>
+            Change
+          </button>
+        </p>
+      ) : (
+        <div className="qst-banner qst-banner-error qst-mt">
+          <span className="qst-grow">Claude doesn't have your CV, so it can't tell what you've already done: questions about your background will be generic, or wrong.</span>
+          {detail.latest_cv && (
+            <button className="qst-small" title={`“${detail.latest_cv.title}”`} onClick={useLatestCv}>
+              Use your latest CV
+            </button>
+          )}
+          <button className="qst-small" onClick={onDetails}>
+            Add your CV
+          </button>
+        </div>
+      )}
+      {detail.stale && !busy && !choosing && (
+        <div className="qst-banner qst-banner-info qst-mt">
+          <span className="qst-grow">The details, CV or resources have changed since these questions were worked out.</span>
+          <button className="qst-small" onClick={regenerate}>
+            Regenerate
+          </button>
+        </div>
+      )}
+      {choosing && (
+        <div className="qst-card qst-choice qst-mt" role="group" aria-label="Regenerate the likely questions">
+          <strong>Regenerate the likely questions</strong>
+          <p className="qst-small">
+            Claude works them out again from the details, CV and resources as they are now. The questions you haven't answered are replaced; questions you added yourself stay. You've answered {answered}: what should happen to {answered === 1 ? "it" : "them"}?
+          </p>
+          <div className="qst-row qst-wrap">
+            <button className="qst-primary qst-small" onClick={() => generate("keep")}>
+              Keep {answered === 1 ? "it" : "them"}
+            </button>
+            <button className="qst-small" disabled={!notes.available} title={notes.available ? `Saved to “${notes.topic}” first` : notes.reason} onClick={() => generate("save")}>
+              Save to Notes, then remove
+            </button>
+            <button className="qst-small" onClick={removeAnswered}>
+              Remove {answered === 1 ? "it" : "them"}
+            </button>
+            <button className="qst-small qst-quiet" onClick={() => setChoosing(false)}>
+              Cancel
+            </button>
+          </div>
+          {!notes.available && <p className="qst-muted qst-small">{notes.reason}</p>}
+        </div>
+      )}
       {job || detail.generating ? (
         job ? (
           <JobPanel
@@ -633,7 +843,7 @@ function PrepCard({ detail, onChange, onNext }: { detail: RoleDetail; onChange: 
       ) : questions.length === 0 ? (
         <div className="qst-empty">
           {detail.resources.length === 0 && <p className="qst-muted qst-small">Tip: add the job advert first (step 1): the questions get much more specific.</p>}
-          <button className="qst-primary" onClick={generate}>
+          <button className="qst-primary" onClick={() => generate()}>
             Work out the likely questions
           </button>
         </div>
@@ -655,7 +865,7 @@ function PrepCard({ detail, onChange, onNext }: { detail: RoleDetail; onChange: 
             <button className="qst-small" disabled={own.trim().length < 3} onClick={addOwn}>
               Add
             </button>
-            <button className="qst-small" disabled={!!job || detail.generating} onClick={generate}>
+            <button className="qst-small" disabled={busy} onClick={() => generate()}>
               Suggest more
             </button>
           </div>
@@ -770,7 +980,7 @@ function PrepItem({ q, onChange, onError }: { q: PrepQuestion; onChange: () => v
 }
 
 // -- practise ----------------------------------------------------------------------------------------
-function PractiseCard({ shell, space, detail }: { shell: Shell; space: Space; detail: RoleDetail }) {
+function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shell: Shell; space: Space; detail: RoleDetail; roles: RoleOption[]; onNewFor: (s: SessionRow) => void; onMoved: () => void }) {
   const api = useApi();
   const { role, resources, questions, sessions } = detail;
   const offered = (shell.catalogue?.modes ?? []).filter((m) => space.modes.includes(m.key));
@@ -856,7 +1066,10 @@ function PractiseCard({ shell, space, detail }: { shell: Shell; space: Space; de
                 <li key={r.id}>
                   <label className="qst-check">
                     <input type="checkbox" checked={chosen.includes(r.id)} onChange={() => setChosen(toggle(chosen, r.id))} />
-                    <span className="qst-grow">{r.title}</span>
+                    <span className="qst-grow">
+                      {r.kind === "cv" ? "Your CV: " : ""}
+                      {r.title}
+                    </span>
                   </label>
                 </li>
               ))}
@@ -877,19 +1090,45 @@ function PractiseCard({ shell, space, detail }: { shell: Shell; space: Space; de
       <section className="qst-card">
         <h2>Practice interviews for this role</h2>
         {sessions.length === 0 ? <p className="qst-muted">None yet. They'll all be listed here, with their scores.</p> : <SessionList sessions={sessions} shell={shell} />}
+        {sessions.length > 0 && (
+          <details className="qst-mt qst-move">
+            <summary className="qst-muted qst-small">Is one of these for a different interview?</summary>
+            <ul className="qst-plain-list qst-company-list">
+              {sessions.map((s) => (
+                <li key={s.id}>
+                  <span>
+                    {s.title} <span className="qst-muted qst-small">{dateTime(s.started_at)}</span>
+                  </span>
+                  <FileUnder
+                    session={s}
+                    roles={roles}
+                    prompt="Move to…"
+                    allowNone
+                    onNew={() => onNewFor(s)}
+                    onPick={(roleId) =>
+                      api.fileSession(s.id, roleId).then(
+                        () => onMoved(),
+                        () => undefined,
+                      )
+                    }
+                  />
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </section>
     </>
   );
 }
 
 // -- sessions from before interviews were filed by company ------------------------------------------
-function Unfiled({ sessions, companies, shell, onFiled }: { sessions: SessionRow[]; companies: Company[]; shell: Shell; onFiled: () => void }) {
+function Unfiled({ sessions, roles, shell, onFiled, onNewFor }: { sessions: SessionRow[]; roles: RoleOption[]; shell: Shell; onFiled: () => void; onNewFor: (s: SessionRow) => void }) {
   const api = useApi();
-  const roles = companies.flatMap((c) => c.roles.map((r) => ({ id: r.id, label: `${c.name} · ${r.title}` })));
   return (
     <section className="qst-card qst-mt">
       <h2>Practice interviews not filed under a company</h2>
-      <p className="qst-muted qst-small">File each under its company and role, so it's listed with that interview.</p>
+      <p className="qst-muted qst-small">File each under its company and role (or start a new interview for it), so it's listed with that interview.</p>
       <ul className="qst-plain-list qst-company-list">
         {sessions.map((s) => (
           <li key={s.id}>
@@ -901,32 +1140,49 @@ function Unfiled({ sessions, companies, shell, onFiled }: { sessions: SessionRow
                 {s.score != null ? ` · ${s.score}/10` : ""}
               </span>
             </button>
-            {roles.length > 0 ? (
-              <select
-                className="qst-small-select"
-                value=""
-                aria-label={`File ${s.title}`}
-                onChange={(e) =>
-                  e.target.value &&
-                  api.fileSession(s.id, Number(e.target.value)).then(
-                    () => (onFiled(), shell.changed()),
-                    () => undefined,
-                  )
-                }
-              >
-                <option value="">File under…</option>
-                {roles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <span className="qst-muted qst-small">Create the interview first</span>
-            )}
+            <FileUnder
+              session={s}
+              roles={roles}
+              onNew={() => onNewFor(s)}
+              onPick={(roleId) =>
+                api.fileSession(s.id, roleId).then(
+                  () => (onFiled(), shell.changed()),
+                  () => undefined,
+                )
+              }
+              prompt="File under…"
+            />
           </li>
         ))}
       </ul>
     </section>
+  );
+}
+
+/** A select: one of your interviews, a new interview for this session, or (when moving) not filed. */
+function FileUnder({ session, roles, prompt, onPick, onNew, allowNone }: { session: SessionRow; roles: RoleOption[]; prompt: string; onPick: (roleId: number | null) => void; onNew: () => void; allowNone?: boolean }) {
+  return (
+    <select
+      className="qst-small-select"
+      value=""
+      aria-label={`${prompt} ${session.title}`}
+      onChange={(e) => {
+        const v = e.target.value;
+        if (v === "new") onNew();
+        else if (v === "none") onPick(null);
+        else if (v) onPick(Number(v));
+      }}
+    >
+      <option value="">{prompt}</option>
+      {roles
+        .filter((r) => r.id !== session.role_id)
+        .map((r) => (
+          <option key={r.id} value={r.id}>
+            {r.label}
+          </option>
+        ))}
+      <option value="new">+ A new interview for it…</option>
+      {allowNone && <option value="none">Not filed under an interview</option>}
+    </select>
   );
 }

@@ -486,3 +486,8 @@
 .qst .qst-prep-q.done { border-left-color: var(--sp, var(--qst-accent)); }
 .qst .qst-prep-q > p { margin: 2px 0 6px; }
 .qst .qst-prep-q textarea { width: 100%; box-sizing: border-box; margin-top: 6px; font-family: var(--qst-font-reading); line-height: 1.5; }
+.qst .qst-choice { border-color: var(--sp, var(--qst-accent)); background: var(--qst-subtle); }
+.qst .qst-choice > p { margin: 6px 0 10px; }
+.qst .qst-move > summary { cursor: pointer; }
+.qst .qst-cv .qst-banner { margin: 6px 0; }
+.qst .qst-prep-q > .qst-row { flex-wrap: nowrap; align-items: flex-start; }

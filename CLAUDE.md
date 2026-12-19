@@ -57,7 +57,12 @@ formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) 
 - Interviews (`interviews.py`, Interview prep only; other spaces keep SetupView): `companies` (names unique
   ignoring case) > `roles` (a saved interview; the same title at the same company is the same role) >
   sessions (`role_id`). Role resources have `role_id` and stay out of the space's own list; `general` marks
-  generally useful ones; `library()` lists each copy once. Likely questions (`prompts.PrepQuestions`, report
+  generally useful ones; `library()` lists each copy once. One resource per role has `kind` 'cv'
+  (`interviews.set_cv` replaces it; new roles copy the latest; the prep prompt fences it as <cv>).
+  Earlier practice (`weak_spots`, from any interview) is a gauge of skills only: the prompts forbid taking
+  topics, companies or recruiters' remarks from it, and role sessions are told the space memory may be about
+  other companies. `roles.prep_inputs` fingerprints details + CV + ticked resources (`stale`); Regenerate
+  replaces unanswered suggestions only after Claude answers, and "save" sends to Notes before anything goes. Likely questions (`prompts.PrepQuestions`, report
   model, a `prep` job on the research lane, one at a time per role) go in `prep_questions` with the user's
   bullets. Bullets go to Orpheus Notes only by append (the inbox can't edit): `notes_hash` records what was
   sent, a changed answer is appended again with "(updated)". Sent on session start and on Save to Notes.

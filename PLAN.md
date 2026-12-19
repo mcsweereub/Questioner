@@ -154,3 +154,6 @@ nothing is sent twice). Audio isn't kept by default (a setting keeps it for play
    (append; "(updated)" when changed) when practice starts or on Save to Notes. Practice brings the prepared
    questions into the interviewer's prompt and the report checks whether the points were used. CLI
    `interviews`, `prep`, `prepare --role-id/--employer/--role/--no-prep`.
+   Then: a CV per interview (resources `kind` 'cv'; new interviews take the latest), Regenerate when the
+   inputs change (`roles.prep_inputs` fingerprint; answered ones kept / saved to Notes and removed / removed),
+   earlier practice only as a gauge of skills (never topics), moving sessions between interviews.

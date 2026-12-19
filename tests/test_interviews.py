@@ -171,3 +171,112 @@ def test_note_tags_fold_accents():
     from questioner import notes
     assert notes.tag("Kōwhai Labs") == "kowhai-labs"
     assert notes.tag("Café & Co.") == "cafe-co"
+
+
+def test_each_interview_has_a_cv_and_new_ones_start_with_the_latest(client, store, fake_claude):
+    a = new_role(client)["role"]
+    d = client.get(f"/api/roles/{a['id']}").json()
+    assert d["cv"] is None and d["latest_cv"] is None
+    client.post(f"/api/roles/{a['id']}/resources", json={"title": "CV 2025", "text": "Alex. Fintech since 2019.", "kind": "cv"})
+    cv = client.post(f"/api/roles/{a['id']}/resources", json={"title": "CV 2026", "text": "Alex. Fintech since 2019. Go.", "kind": "cv"}).json()["resource"]
+    d = client.get(f"/api/roles/{a['id']}").json()
+    assert d["cv"]["id"] == cv["id"] and [r["title"] for r in d["resources"]] == ["CV 2026"]  # replaced, not added
+    # A new interview starts with your latest CV; one created without it is offered it.
+    b = new_role(client, company="InfoTrack", title=".NET Developer")["role"]
+    b_cv = client.get(f"/api/roles/{b['id']}").json()["cv"]
+    assert b_cv["title"] == "CV 2026" and b_cv["id"] != cv["id"]
+    c = new_role(client, company="Sinara", title="Engineer", with_cv=False)["role"]
+    d = client.get(f"/api/roles/{c['id']}").json()
+    assert d["cv"] is None and d["latest_cv"]["title"] == "CV 2026"
+    client.post(f"/api/roles/{c['id']}/resources/copy", json={"resource_id": d["latest_cv"]["id"]})
+    assert client.get(f"/api/roles/{c['id']}").json()["cv"]["title"] == "CV 2026"
+    # Marking a resource you already added as the CV.
+    note = client.post(f"/api/roles/{c['id']}/resources", json={"title": "My resume", "text": "Alex, newer."}).json()["resource"]
+    client.put(f"/api/resources/{note['id']}", json={"kind": "cv"})
+    d = client.get(f"/api/roles/{c['id']}").json()
+    assert d["cv"]["id"] == note["id"] and len(d["resources"]) == 1
+    # The questions are made knowing the CV.
+    client.post(f"/api/roles/{c['id']}/questions/generate")
+    assert "<cv>\nAlex, newer.\n</cv>" in fake_claude.calls[-1]["user"]
+
+
+def test_questions_without_a_cv_dont_assume_a_background(client, fake_claude):
+    role = new_role(client, with_cv=False)["role"]
+    client.post(f"/api/roles/{role['id']}/questions/generate")
+    assert "You don't have their CV" in fake_claude.calls[-1]["user"]
+
+
+def test_cv_titles_are_recognised():
+    from questioner.store import looks_like_cv
+    assert looks_like_cv("Reuben_McSweeney_CV_v2") and looks_like_cv("Résumé 2026") and looks_like_cv("x", "my-cv.pdf")
+    assert not looks_like_cv("CVS pharmacy advert") and not looks_like_cv("Job advert")
+
+
+def test_other_interviews_only_gauge_how_you_answer(client, store, fake_claude):
+    iv = space_id(client)
+    old = new_role(client, company="InfoTrack", title=".NET Developer")["role"]
+    s = client.post("/api/sessions", json={"space_id": iv, "mode": "interview", "role_id": old["id"]}).json()["session"]
+    store.update_session(s["id"], {"status": "reported", "report": {
+        "improvements": ["Lead with the headline: the recruiter warned microservices would come up."]}})
+    new = new_role(client, company="Sinara", title="Engineer")["role"]
+    client.post(f"/api/roles/{new['id']}/questions/generate")
+    user = fake_claude.calls[-1]["user"]
+    assert "<earlier_practice>" in user and "the recruiter warned microservices" in user
+    assert "Never take a topic" in user and "gauge of how they answer" in user
+
+
+def test_regenerating_replaces_unanswered_questions(client, store, fake_claude, inbox):
+    role = new_role(client)["role"]
+    rid = role["id"]
+    client.post(f"/api/roles/{rid}/questions/generate")
+    qs = client.get(f"/api/roles/{rid}").json()["questions"]
+    why, disagree = qs
+    client.put(f"/api/prep/{why['id']}", json={"bullets": "- I use it daily"})
+    mine = client.post(f"/api/roles/{rid}/questions", json={"question": "What's your notice period?"}).json()["question"]
+    # Changing the details or resources makes the questions out of date.
+    assert client.get(f"/api/roles/{rid}").json()["stale"] is False
+    client.put(f"/api/roles/{rid}", json={"details": "Second round, system design."})
+    assert client.get(f"/api/roles/{rid}").json()["stale"] is True
+    # Keep: the answered one and your own stay, the unanswered suggestion is replaced.
+    job = client.post(f"/api/roles/{rid}/questions/generate", json={"replace": True, "answered": "keep"}).json()["job"]
+    assert job["result"]["removed"] == 1 and "List the 13 most likely" in fake_claude.calls[-1]["user"]
+    d = client.get(f"/api/roles/{rid}").json()
+    ids = {q["id"] for q in d["questions"]}
+    assert why["id"] in ids and mine["id"] in ids and disagree["id"] not in ids and len(ids) == 3
+    assert d["stale"] is False
+    # Save and remove: the answer goes to Notes first, then the question goes.
+    client.post(f"/api/roles/{rid}/questions/generate", json={"replace": True, "answered": "save"})
+    assert sent(inbox)[-1]["title"] == why["question"]
+    left = [q["question"] for q in client.get(f"/api/roles/{rid}").json()["questions"]]
+    assert "What's your notice period?" in left and left.count("Why do you want to work at Monzo?") == 1
+    assert why["id"] not in {q["id"] for q in client.get(f"/api/roles/{rid}").json()["questions"]}
+
+
+def test_save_and_remove_needs_notes(client, monkeypatch):
+    monkeypatch.delenv("HUB_NOTES_INBOX", raising=False)
+    role = new_role(client)["role"]
+    client.post(f"/api/roles/{role['id']}/questions/generate")
+    q = client.get(f"/api/roles/{role['id']}").json()["questions"][0]
+    client.put(f"/api/prep/{q['id']}", json={"bullets": "- an answer"})
+    r = client.post(f"/api/roles/{role['id']}/questions/generate", json={"replace": True, "answered": "save"})
+    assert r.status_code == 409
+    assert q["id"] in {x["id"] for x in client.get(f"/api/roles/{role['id']}").json()["questions"]}
+
+
+def test_a_new_interview_can_take_an_unfiled_session(client):
+    iv = space_id(client)
+    s = client.post("/api/sessions", json={"space_id": iv, "mode": "interview"}).json()["session"]
+    assert [x["id"] for x in client.get("/api/interviews").json()["unfiled"]] == [s["id"]]
+    role = new_role(client, company="InfoTrack", title=".NET Developer", file_session_id=s["id"])["role"]
+    d = client.get(f"/api/roles/{role['id']}").json()
+    assert [x["id"] for x in d["sessions"]] == [s["id"]] and client.get("/api/interviews").json()["unfiled"] == []
+
+
+def test_practice_for_a_role_keeps_other_companies_out(client, store):
+    iv = space_id(client)
+    store.update_space(iv, {"memory": "InfoTrack's recruiter said microservices would come up."})
+    role = new_role(client, company="Sinara", title="Engineer")["role"]
+    s = client.post("/api/sessions", json={"space_id": iv, "mode": "interview", "role_id": role["id"]}).json()["session"]
+    assert "practice for other companies and roles" in s["system"]
+    plain = client.post("/api/sessions", json={"space_id": iv, "mode": "interview"}).json()["session"]
+    assert "practice for other companies and roles" not in plain["system"]

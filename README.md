@@ -29,22 +29,28 @@ interviewer, peer, tutor or panel, and you get a report at the end.
 
 **Interview prep** has its own screen. Each company you interview with has a tab, and each role there a
 sub-tab. A role is a saved interview you come back to, in three steps:
-1. **Details and resources**: the stage and format, plus the role's own resources (titled; paste, upload,
-   a Covr application or The Informant's company research). ★ marks a resource as generally useful (your
-   CV, say). **From another interview…** searches every interview's resources (by title, company, role or
+1. **Details, CV and resources**: the stage and format, **your CV** (each interview has one; a new interview
+   starts with your latest, and a Covr application brings the CV you sent), plus the role's own resources
+   (titled; paste, upload, a Covr application or The Informant's company research). ★ marks a resource as
+   generally useful. **From another interview…** searches every interview's resources (by title, company, role or
    the words inside, generally useful first) and copies one in. Generally useful ones are offered when you
    create the next interview.
 2. **Likely questions**: Claude (Opus, about 40 s) lists the 15 questions this interview is most likely to
    ask, grouped (motivation, experience, behavioural, technical, company and role, curveball), each with why
-   it's likely. Under each you write bullet-point answers (saved as you type). Add your own questions or ask
-   for more. Your answers go to Orpheus Notes (topic "Interview prep: Role at Company", folder Interviews)
+   it's likely. Questions about your background follow your CV (without one, it warns you). Earlier practice
+   runs, for any interview, only steer which skills get tested (structure, giving numbers), never the topics.
+   Under each you write bullet-point answers (saved as you type). Add your own questions or ask for more.
+   When the details, CV or resources change, **Regenerate** works them out again: the questions you haven't
+   answered are replaced, your own stay, and answered ones are kept, saved to Notes then removed, or removed
+   (your choice). Your answers go to Orpheus Notes (topic "Interview prep: Role at Company", folder Interviews)
    when you start practising, or with **Save to Notes**. A changed answer is added again marked "(updated)",
    because Notes only accepts additions.
 3. **Practise**: the interviewer works some of your prepared questions in among its own, and the report says
    whether you used your points. Every practice interview for the role is listed there with its score.
 
 Creating the same role at the same company again opens the existing one. Past sessions from before
-interviews were filed by company can be filed under a role from the bottom of the screen. Other spaces keep
+interviews were filed by company can be filed under a role (or a new interview made for them) from the
+bottom of the screen; one filed in the wrong place can be moved from the role's Practise step. Other spaces keep
 the usual setup screen.
 
 **Covr** (cover letters): in Interview prep, **Start from a Covr application** (when creating an interview) turns that application's job

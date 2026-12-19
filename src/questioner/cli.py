@@ -177,7 +177,8 @@ def cmd_prep(store: Store, a) -> dict[str, Any]:
         raise CliError(f"No interview {a.id}. See `questioner interviews`.")
     return {"interview": {"role_id": role["id"], "company": role["company"], "role": role["title"],
                           "details": role["details"],
-                          "resources": [r["title"] for r in store.role_resources(role["id"])]},
+                          "cv": (interviews.role_cv(store, role["id"]) or {}).get("title"),
+                          "resources": [r["title"] for r in store.role_resources(role["id"]) if r.get("kind") != "cv"]},
             "questions": [{"category": q["category"], "question": q["question"], "why": q["why"],
                            "answer_bullets": q["bullets"]} for q in store.prep_questions(role["id"])],
             "practice_sessions": [{"id": s["id"], "title": s["title"], "started_at": s["started_at"], "score": s["score"]}

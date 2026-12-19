@@ -61,7 +61,8 @@ def resources_block(resources: list[dict[str, Any]]) -> str:
         if len(text) > room:
             text = text[:room] + "\n[... cut for length]"
         used += len(text)
-        out.append(_fence("resource", text, title=(r.get("title") or "").replace('"', "'")))
+        out.append(_fence("resource", text, title=(r.get("title") or "").replace('"', "'"),
+                          kind="the user's CV" if r.get("kind") == "cv" else ""))
     return "\n\n".join(out)
 
 
@@ -103,6 +104,10 @@ def conversation_system(space: dict[str, Any], mode_key: str, setup: dict[str, A
     if memory:
         parts.append("What you know from the user's past sessions in this field (build on it; don't repeat questions "
                      "they've already practised well unless asked):\n" + _fence("space_memory", memory[:MAX_MEMORY_CHARS]))
+        if "prep" in setup:  # an interview filed under a company and role
+            parts.append("Some of those past sessions were practice for other companies and roles. Use them only for "
+                         "how the user answers. Anything there about another company, role, recruiter or interview is "
+                         "not about this one: don't bring it up.")
     res = resources_block(resources)
     if res:
         parts.append("Resources the user chose for this session (draw on them where relevant):\n" + res)
@@ -440,8 +445,9 @@ class PrepQuestion(BaseModel):
     question: str = Field(description="The question as this interviewer would ask it, one sentence.")
     category: Literal["Motivation", "Experience", "Behavioural", "Technical", "Company and role", "Curveball"]
     why: str = Field(description=(
-        "Why it's likely in this interview, in one short sentence, pointing at the evidence (the advert asks for X, "
-        "the company is Y, it's a first round with the hiring manager)."))
+        "Why it's likely in this interview, in one short sentence, pointing at the evidence in this interview's own "
+        "details, material or the user's CV (the advert asks for X, the company is Y, it's a first round with the "
+        "hiring manager). Never earlier practice runs."))
 
 
 class PrepQuestions(BaseModel):
@@ -453,7 +459,9 @@ def prep_system(space: dict[str, Any], spelling: str) -> str:
         "You help the user prepare for a real job interview. List the questions they are most likely to be asked in "
         "this interview, so they can write bullet-point answers before a spoken practice run.",
         "Be specific to this role, company and stage: use the job advert, the company research, their CV and their "
-        "notes. Prefer questions an interviewer for this role would really ask over generic ones, but include the "
+        "notes for this interview. Questions about their background must fit their CV: ask about what they have "
+        "really done, and never ask them to explain a move into a field, sector or kind of work they're already in. "
+        "Prefer questions an interviewer for this role would really ask over generic ones, but include the "
         "standard ones that almost always come up (like why this company) when they fit. Cover a spread of "
         "categories. Technical questions should match the technologies and level in the material.",
         "Write questions as the interviewer would say them. Don't answer them. Don't repeat or rephrase questions "
@@ -466,16 +474,26 @@ def prep_system(space: dict[str, Any], spelling: str) -> str:
 
 
 def prep_user(role: dict[str, Any], resources: list[dict[str, Any]], existing: list[str], weak_spots: list[str],
-              count: int) -> str:
+              count: int, cv: dict[str, Any] | None = None) -> str:
     parts = [f"The interview: {role['title']} at {role['company']}."]
     if (role.get("details") or "").strip():
         parts.append(_fence("interview_details", role["details"]))
+    if cv and (cv.get("text") or "").strip():
+        parts.append("Their CV (what they have already done):\n" + _fence("cv", cv["text"][:MAX_RESOURCE_CHARS // 2]))
+    else:
+        parts.append("You don't have their CV, so you don't know their background. Keep questions about it open: "
+                     "don't assume a career change, a move into a sector, a level or years of experience.")
     res = resources_block(resources)
     if res:
         parts.append("Material for this interview:\n" + res)
     if weak_spots:
-        parts.append("What their practice runs for this role said to work on (questions that probe these are useful):\n"
-                     + _fence("weak_spots", "\n".join(f"- {w}" for w in weak_spots[:12])))
+        parts.append(
+            "What reports on their earlier practice runs said to work on. Some of these runs were for other companies "
+            "and roles. Use them only as a gauge of how they answer, to choose which skills a few questions should "
+            "test (for example structure, getting to the point, giving numbers). Never take a topic, technology, "
+            "company, person, or anything a recruiter or interviewer said from them, and never cite them as a "
+            "reason: every question's subject and reason comes from this interview's details, material and CV.\n"
+            + _fence("earlier_practice", "\n".join(f"- {w}" for w in weak_spots[:12])))
     if existing:
         parts.append("Questions they already have (don't repeat these):\n"
                      + _fence("existing_questions", "\n".join(f"- {q}" for q in existing)))

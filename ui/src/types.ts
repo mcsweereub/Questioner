@@ -155,6 +155,20 @@ export interface Resource {
   role_id?: number | null;
   /** Generally useful: found first when adding from the library. */
   general?: boolean;
+  /** "cv": the user's CV (an interview has one). */
+  kind?: ResourceKind;
+}
+
+export type ResourceKind = "" | "cv";
+
+/** A CV as offered or shown (no text). */
+export interface CvSummary {
+  id: number;
+  title: string;
+  filename: string;
+  chars: number;
+  updated_at: string;
+  role_id: number | null;
 }
 
 /** A resource found in the library (any interview's, or a generally useful one). */
@@ -164,6 +178,7 @@ export interface LibraryItem {
   title: string;
   filename: string;
   general: boolean;
+  kind: ResourceKind;
   chars: number;
   preview: string;
   role_title: string | null;
@@ -223,6 +238,11 @@ export interface RoleDetail {
   questions: PrepQuestion[];
   sessions: SessionRow[];
   generating: boolean;
+  /** This interview's CV, and (when it has none) your latest from another interview, to offer. */
+  cv: CvSummary | null;
+  latest_cv: CvSummary | null;
+  /** The details, CV or ticked resources changed since the questions were made. */
+  stale: boolean;
   notes: { available: boolean; topic: string; pending: number; reason: string };
 }
 

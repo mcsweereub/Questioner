@@ -30,6 +30,7 @@ polls it to notice changes made by background jobs.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from collections.abc import Iterable
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS roles (
   covr_application_id INTEGER,               -- started from this Covr application
   covr_label TEXT NOT NULL DEFAULT '',
   archived INTEGER NOT NULL DEFAULT 0,
+  prep_inputs TEXT NOT NULL DEFAULT '',      -- fingerprint of what the likely questions were made from
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -271,6 +273,15 @@ class Store:
             # findable as generally useful.
             self.db.execute("UPDATE resources SET general = 1 WHERE role_id IS NULL AND space_id IN "
                             "(SELECT id FROM spaces WHERE key = 'interview')")
+        if "kind" not in cols:
+            # 'cv': the user's CV (an interview has one; new interviews start with the latest).
+            self.db.execute("ALTER TABLE resources ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            for r in self.db.execute("SELECT id, title, filename FROM resources").fetchall():
+                if looks_like_cv(r[1], r[2]):
+                    self.db.execute("UPDATE resources SET kind = 'cv' WHERE id = ?", (r[0],))
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(roles)")}
+        if cols and "prep_inputs" not in cols:
+            self.db.execute("ALTER TABLE roles ADD COLUMN prep_inputs TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self.lock:
@@ -405,7 +416,7 @@ class Store:
         first, then newest. Every word of `query` must match the title, file name, company or role (or,
         failing that, the text). Copies (same title and text, e.g. your CV in each interview) are listed
         once, and none the role `exclude_role` already has."""
-        sql = ("SELECT r.id, r.space_id, r.role_id, r.title, r.filename, r.general, r.use_by_default, r.created_at,"
+        sql = ("SELECT r.id, r.space_id, r.role_id, r.title, r.filename, r.general, r.kind, r.use_by_default, r.created_at,"
                " r.updated_at, r.text, length(r.text) AS chars, substr(r.text, 1, 240) AS preview, ro.title AS role_title,"
                " c.name AS company FROM resources r LEFT JOIN roles ro ON ro.id = r.role_id"
                " LEFT JOIN companies c ON c.id = ro.company_id WHERE r.space_id = ?")
@@ -438,16 +449,16 @@ class Store:
         return decode_resource(r) if r else None
 
     def add_resource(self, space_id: int, title: str, text: str, filename: str = "", use_by_default: bool = True,
-                     *, role_id: int | None = None, general: bool = False) -> dict[str, Any]:
+                     *, role_id: int | None = None, general: bool = False, kind: str = "") -> dict[str, Any]:
         t = now()
         rid = self.write("INSERT INTO resources(space_id, role_id, title, filename, text, use_by_default, general,"
-                         " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         " kind, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (space_id, role_id, title or filename or "Untitled", filename, text, int(use_by_default),
-                          int(general), t, t))
+                          int(general), kind, t, t))
         return self.resource(rid)  # type: ignore[return-value]
 
     def update_resource(self, res_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
-        v = {k: values[k] for k in ("title", "text", "use_by_default", "general") if k in values}
+        v = {k: values[k] for k in ("title", "text", "use_by_default", "general", "kind") if k in values}
         for k in ("use_by_default", "general"):
             if k in v:
                 v[k] = int(bool(v[k]))
@@ -579,8 +590,8 @@ class Store:
         return self.role(rid)  # type: ignore[return-value]
 
     def update_role(self, role_id: int, values: dict[str, Any]) -> dict[str, Any] | None:
-        v = {k: values[k] for k in ("title", "details", "setup", "covr_application_id", "covr_label", "archived")
-             if k in values}
+        v = {k: values[k] for k in ("title", "details", "setup", "covr_application_id", "covr_label", "archived",
+                                    "prep_inputs") if k in values}
         if "setup" in v:
             v["setup"] = json.dumps(v["setup"])
         if "archived" in v:
@@ -727,6 +738,13 @@ def decode_space(r: dict[str, Any]) -> dict[str, Any]:
     r["archived"] = bool(r.get("archived"))
     r["builtin"] = bool(r.get("key"))
     return r
+
+
+CV_TITLE = re.compile(r"(?<![a-z])(cv|resume|résumé|curriculum vitae)(?![a-z])")
+
+
+def looks_like_cv(title: str, filename: str = "") -> bool:
+    return bool(CV_TITLE.search(f"{title} {filename}".lower()))
 
 
 def decode_resource(r: dict[str, Any]) -> dict[str, Any]:
