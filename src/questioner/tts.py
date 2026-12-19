@@ -224,7 +224,6 @@ PIPER_VOICES: list[tuple[str, str]] = [
     ("en_US-ryan-medium", "Ryan · American, male"),
     ("en_US-joe-medium", "Joe · American, male"),
 ]
-VOICES = PIPER_VOICES  # older name
 DEFAULT_VOICE = "en_GB-alba-medium"
 
 
@@ -450,8 +449,3 @@ ENGINES: dict[str, Callable[[], Engine]] = {"phonon": Phonon, "piper": Piper}
 
 def engine(name: str) -> Engine:
     return ENGINES[name]()
-
-
-def available() -> tuple[bool, str]:
-    """Piper's availability (older name)."""
-    return Piper().available()

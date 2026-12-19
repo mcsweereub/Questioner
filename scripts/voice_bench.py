@@ -16,6 +16,7 @@ import os
 import platform
 import statistics
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -69,11 +70,33 @@ def main() -> None:
     ap.add_argument("--voice", default="")
     ap.add_argument("--threads", type=int, default=tts.THREADS)
     ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--whisper-busy", action="store_true",
+                    help="keep faster-whisper (base.en) transcribing meanwhile, as the answer re-check does mid-call")
     a = ap.parse_args()
     tts.THREADS = a.threads
     base_mb = peak_mb()
+    stop = threading.Event()
+    if a.whisper_busy:
+        import numpy as np
+        from faster_whisper import WhisperModel
+
+        from questioner import voice
+
+        whisper = WhisperModel("base.en", device="cpu", compute_type="int8", download_root=str(voice.models_dir()),
+                               cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+        noise = (np.random.default_rng(0).standard_normal(16000 * 30) * 0.05).astype(np.float32)
+
+        def busy() -> None:
+            while not stop.is_set():
+                list(whisper.transcribe(noise, language="en")[0])
+
+        threading.Thread(target=busy, daemon=True).start()
+        time.sleep(2)
 
     engine = tts.engine(a.engine)
+    engine.available()  # imports the engine's runtime
+    import numpy  # noqa: F401
+    imported_mb = peak_mb()
     voice = a.voice or engine.default
     t = time.perf_counter()
     engine.load_now(voice)  # download (if needed) and load
@@ -96,15 +119,17 @@ def main() -> None:
                 audio_s += samples / engine.sample_rate
                 synth_s += took
 
+    stop.set()
     print(json.dumps({
-        **machine(), "engine": a.engine, "voice": voice, "threads": a.threads,
+        **machine(), "engine": a.engine, "voice": voice, "threads": a.threads, "whisper_busy": a.whisper_busy,
         "load_s": round(load_s, 2),
         "first_audio_ms_median": round(statistics.median(first) * 1000),
         "first_audio_ms_max": round(max(first) * 1000),
         "sentence_s_median": round(statistics.median(per_sentence), 3),
         "sentence_s_max": round(max(per_sentence), 3),
         "real_time_factor": round(synth_s / audio_s, 3),
-        "peak_mb": round(peak_mb()), "python_baseline_mb": round(base_mb),
+        "peak_mb": round(peak_mb()), "python_baseline_mb": round(base_mb), "after_imports_mb": round(imported_mb),
+        "model_and_speaking_mb": round(peak_mb() - imported_mb),
     }))
 
 

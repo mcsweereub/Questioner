@@ -40,10 +40,16 @@ formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) 
   (test_informant.py).
 - Notes only through MyHub's inbox (`notes.py`: HUB_NOTES_INBOX, write .tmp then rename to .json; HUB_NOTES_DIR
   read-only for topic titles). `notes_exports` records what went where. Standalone there's no inbox: say so.
-- Piper (`tts.py`): voices download on demand to models_dir()/piper; sessions are built with 4 intra-op
-  threads and no spinning (the default per-core spinning pool slowed Piper 30x while Whisper re-checked).
-  The UI plays WAV with Web Audio (not <audio>/blob URLs: hubcontract's CSP stays as is) and falls back to
-  speechSynthesis per sentence. Tests use a fake loader/downloader.
+- Local voices (`tts.py`, research in docs/voice-research.md): `Engine` base with two engines. Phonon
+  (default, `ptts` wheel, phonon-31m-en + phonon-voices pinned to a revision, files into
+  models_dir()/phonon; one model speaks every voice; `ptts.set_num_threads(THREADS)`; `phonon_text` fixes
+  "£5.50"/"50p"; speech rate -> `duration_delta`). Piper is the fallback (models_dir()/piper; 4 intra-op
+  threads, no spinning: the default spinning pool slowed it 30x while Whisper re-checked). The UI asks
+  `/api/tts/stream` per sentence (raw 16-bit PCM, X-Sample-Rate; made on a worker thread into a queue so a
+  slow reader never holds the voice lock) and plays each piece with Web Audio as it arrives (not
+  <audio>/blob URLs: hubcontract's CSP stays as is); speechSynthesis speaks any sentence that fails.
+  `/api/tts/speak` (whole WAV) serves the blind comparison (VoiceCompare.tsx). Tests use fake
+  loaders/downloaders; scripts/voice_bench.py measures the real thing.
 - The `questioner` CLI (`cli.py`) and `skill.md` change together (tests/test_cli.py), then re-run
   `uv run questioner install-skill`. `prepare` stores the session and sets meta `open_session`; the UI
   opens it from /api/status and clears it (POST /api/open-session/done). Shared logic is in `actions.py`.
@@ -68,7 +74,7 @@ formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) 
   sent, a changed answer is appended again with "(updated)". Sent on session start and on Save to Notes.
   `setup["prep"]` is the snapshot practice uses (`<prepared_questions>` / `<prepared_answers>` fences).
 - Segments (topics) are stored per session from the report: they're the input for "Save to Notes" later.
-- Speech output is the browser's speechSynthesis. The automatic voice is local only: online voices send
+- Browser speech output (engine "browser", and the fallback) is speechSynthesis. The automatic voice is local only: online voices send
   text to Microsoft and are used only when picked by name (`speech.ts` `isOnline`).
 - Microphone (`voice.py`): MyHub's module browser denies permission requests, so capture must be in the
   backend (sounddevice, WASAPI devices, resampled to 16 kHz + faster-whisper), not getUserMedia. Turn ends
