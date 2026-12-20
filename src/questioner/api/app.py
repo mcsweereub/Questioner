@@ -48,6 +48,9 @@ from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
 from ..store import Store, now
 
 MODEL = r"^([A-Za-z0-9._:\[\]-]{1,100})?$"
+PIPER_VOICE = r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$"
+PHONON_VOICE = r"^[A-Za-z][A-Za-z-]{0,40}$"
+ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
 ModeKey = Literal["interview", "discussion", "teach", "quiz", "pitch", "think_aloud"]
 Short = Field(max_length=200)
 
@@ -77,8 +80,9 @@ class SettingsIn(Strict):
     covr_dir: str | None = Field(default=None, max_length=400)
     transcript_dir: str | None = Field(default=None, max_length=400)
     informant_dir: str | None = Field(default=None, max_length=400)
-    tts_engine: Literal["browser", "piper"] | None = None
-    piper_voice: str | None = Field(default=None, pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
+    tts_engine: Literal["browser", "piper", "phonon"] | None = None
+    piper_voice: str | None = Field(default=None, pattern=PIPER_VOICE)
+    phonon_voice: str | None = Field(default=None, pattern=PHONON_VOICE)
 
 
 class RubricIn(Strict):
@@ -267,13 +271,15 @@ class NotesIn(Strict):
 
 
 class SpeakIn(Strict):
+    engine: Literal["piper", "phonon"] = "piper"
     text: str = Field(min_length=1, max_length=2000)
-    voice: str = Field(pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
+    voice: str = Field(pattern=ANY_VOICE)
     rate: float = Field(default=1.0, ge=0.7, le=1.4)
 
 
 class VoiceIdOnly(Strict):
-    voice: str = Field(pattern=r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$")
+    engine: Literal["piper", "phonon"] = "piper"
+    voice: str = Field(pattern=ANY_VOICE)
 
 
 class AskIn(Strict):
@@ -331,7 +337,7 @@ def checked_quotes(quotes: list[dict[str, Any]], turns: list[dict[str, Any]]) ->
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
                static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
                speech: voice.Voice | None = None, covr_app: covr.Covr | None = None, piper: tts.Piper | None = None,
-               opener=None, informant_app: informant.Informant | None = None, audio: voice.AudioStore | None = None):
+               phonon: tts.Phonon | None = None, opener=None, informant_app: informant.Informant | None = None, audio: voice.AudioStore | None = None):
     """`complete`: the structured Claude call (claude.complete; tests pass a fake). `live`: the live-call
     manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
     one with a fake microphone and transcriber). `covr_app` / `informant_app`: Covr's and The Informant's CLIs
@@ -340,7 +346,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     job_runner = jobs or Jobs()
     calls = live or Live(store)
     mic = speech or voice.Voice()
-    synth = piper or tts.Piper()
+    engines: dict[str, tts.Engine] = {"phonon": phonon or tts.Phonon(), "piper": piper or tts.Piper()}
     open_fn = opener or default_opener
     audio_store = audio or voice.AudioStore(paths.data_dir() / "audio")
 
@@ -1227,35 +1233,48 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             store.add_notes_export(session_id, idx, topic)
         return {"notes_exports": store.notes_exports(session_id)}
 
-    # -- Claude's voice: Piper (local neural voices) ------------------------------------------------
+    # -- Claude's voice: Phonon / Piper (local neural voices, tts.py) --------------------------------
+    def engine_for(name: str) -> tts.Engine:
+        e = engines[name]
+        ok, why = e.available()
+        if not ok:
+            raise HTTPException(503, why)
+        return e
+
     @app.get("/api/tts")
     def tts_info() -> dict[str, Any]:
-        ok, why = tts.available()
-        return {"available": ok, "reason": why, "voices": synth.info(), "default": tts.DEFAULT_VOICE,
-                "folder": str(synth.folder())}
+        return {"engines": [e.info() for e in engines.values()]}
 
     @app.post("/api/tts/prepare")
     def tts_prepare(body: VoiceIdOnly) -> dict[str, Any]:
-        ok, why = tts.available()
-        if not ok:
-            raise HTTPException(503, why)
+        e = engine_for(body.engine)
         try:
-            synth.prepare(body.voice)
-        except tts.TtsError as e:
-            raise HTTPException(422, str(e)) from e
-        return {"status": synth.status(body.voice)}
+            e.prepare(body.voice)
+        except tts.TtsError as err:
+            raise HTTPException(422, str(err)) from err
+        return {"status": e.status(body.voice)}
 
     @app.post("/api/tts/speak")
     def tts_speak(body: SpeakIn) -> Response:
-        """One sentence as WAV (the UI plays it with the Web Audio API)."""
-        ok, why = tts.available()
-        if not ok:
-            raise HTTPException(503, why)
+        """One sentence (or a sample) as a whole WAV."""
+        e = engine_for(body.engine)
         try:
-            audio = synth.synth(body.voice, body.text, body.rate)
-        except tts.TtsError as e:
-            raise HTTPException(422, str(e)) from e
+            audio = e.synth(body.voice, body.text, body.rate)
+        except tts.TtsError as err:
+            raise HTTPException(422, str(err)) from err
         return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/tts/stream")
+    def tts_stream(body: SpeakIn) -> StreamingResponse:
+        """One sentence as raw 16-bit mono PCM, sent as it's made (X-Sample-Rate says the rate): the UI
+        plays each piece with the Web Audio API as it arrives, so speech starts in a few milliseconds."""
+        e = engine_for(body.engine)
+        try:
+            pcm = e.live(body.voice, body.text, body.rate)
+        except tts.TtsError as err:
+            raise HTTPException(422, str(err)) from err
+        return StreamingResponse(pcm, media_type="application/octet-stream",
+                                 headers={"Cache-Control": "no-store", "X-Sample-Rate": str(e.sample_rate)})
 
     # -- voice: microphone + local speech recognition --------------------------------------------
     @app.get("/api/voice")
@@ -1342,4 +1361,4 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     # The hub (or Vite dev server) is another loopback origin. CORS sits outside the guard so
     # preflights, which never carry the token, are answered.
     return CORSMiddleware(secured, allow_origins=origins, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-                          allow_headers=["X-Hub-Token", "Content-Type"])
+                          allow_headers=["X-Hub-Token", "Content-Type"], expose_headers=["X-Sample-Rate"])

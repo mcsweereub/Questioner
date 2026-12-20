@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Shell } from "../App";
 import { useApi } from "../api";
 import { useRecorder } from "../recorder";
-import { Speaker } from "../speech";
+import { Speaker, localVoice } from "../speech";
 import type { Session, Space, Turn, TurnEvent, VoiceInfo } from "../types";
 import { AutoText, ErrorNote, MODE_NAMES, Spinner, slot } from "../ui";
 
@@ -55,16 +55,18 @@ export function CallView({ shell, sessionId, onEnded }: { shell: Shell; sessionI
     sp.rate = settings?.speech_rate ?? 1;
     sp.enabled = voiceOn;
     sp.engine = settings?.tts_engine ?? "browser";
-    sp.piperVoice = settings?.piper_voice ?? "";
-    sp.synth = api.ttsSpeak;
+    sp.localVoice = settings ? localVoice(settings) : "";
+    sp.stream = api.ttsStream;
     sp.prime();
     sp.onStart = () => setSpeaking(true);
     sp.onIdle = () => setSpeaking(false);
-  }, [api, settings?.voice, settings?.speech_rate, settings?.tts_engine, settings?.piper_voice, voiceOn]);
-  // Piper: load the voice now, so the first sentence doesn't wait for it.
+  }, [api, settings, voiceOn]);
+  // A local voice: download/load it now, so the first sentence doesn't wait for it.
+  const engine = settings?.tts_engine;
+  const local = settings ? localVoice(settings) : "";
   useEffect(() => {
-    if (settings?.tts_engine === "piper" && settings.piper_voice) api.ttsPrepare(settings.piper_voice).catch(() => undefined);
-  }, [api, settings?.tts_engine, settings?.piper_voice]);
+    if (engine && engine !== "browser" && local) api.ttsPrepare(engine, local).catch(() => undefined);
+  }, [api, engine, local]);
   useEffect(() => {
     const sp = speaker.current;
     return () => sp.cancel();

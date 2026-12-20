@@ -15,8 +15,9 @@ export interface Settings {
   input_device: string;
   auto_end_seconds: number;
   covr_dir: string;
-  tts_engine: "browser" | "piper";
+  tts_engine: "browser" | LocalEngine;
   piper_voice: string;
+  phonon_voice: string;
   transcript_dir: string;
   informant_dir: string;
   recheck_model: "large-v3-turbo" | "medium.en" | "small.en";
@@ -382,19 +383,28 @@ export interface NotesStatus {
   topics: string[];
 }
 
-export interface PiperVoice {
+/** Voices made on this PC by the backend (tts.py): Phonon (natural) or Piper (older). */
+export type LocalEngine = "phonon" | "piper";
+
+export interface LocalVoice {
   id: string;
   label: string;
   status: "missing" | "downloading" | "loading" | "ready" | "loaded" | "error";
   error: string;
 }
 
-export interface TtsInfo {
+export interface TtsEngine {
+  id: LocalEngine;
+  label: string;
   available: boolean;
   reason: string;
-  voices: PiperVoice[];
+  voices: LocalVoice[];
   default: string;
   folder: string;
+}
+
+export interface TtsInfo {
+  engines: TtsEngine[];
 }
 
 export interface ProgressPoint {

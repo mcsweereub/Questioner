@@ -85,8 +85,14 @@ dropped) and jumps to its turn. Questions and answers are kept with the session.
 as a section to a MyHub note you name (existing topic notes are suggested). It goes through MyHub's
 notes inbox (`HUB_NOTES_INBOX`), so it works even if Questioner closes straight after.
 
-**Natural voices** (Settings → Claude's voice): Piper neural voices synthesised on this PC (about 63 MB
-each, downloaded once). A sentence takes about 0.3 s. If Piper can't speak, the Windows voice takes over.
+**Natural voices** (Settings → Claude's voice): Phonon (Gradium's open 31M-parameter model, Apache 2.0,
+15 British English voices) speaks on this PC. One 65 MB model is downloaded once. Speech streams: Claude
+starts talking about 20-40 ms after the first sentence is written, and Phonon makes speech about 20 times
+faster than it is spoken. The older Piper voices are still there, and if a local voice can't speak, the
+Windows voice takes over. **Compare voices blind…** plays two hidden voices (A and B) reading the same
+sentence; the one you prefer stays on until one is left, and then the names are shown. Measure the voices
+with `uv run python scripts/voice_bench.py phonon` (or `piper`, add `--whisper-busy`). Research and
+measurements: [docs/voice-research.md](docs/voice-research.md).
 
 **From Claude Code**: `uv run questioner install-skill` (once) teaches Claude Code to set up sessions,
 for example "practise an interview for the Monzo job" or "quiz me on hydroponics nutrients". It can also
@@ -112,7 +118,7 @@ src/questioner/
   actions.py     start a session / import a Covr application (shared by the API and the CLI)
   progress.py    scores, rubric and delivery over time;  notes.py  Save to Notes (MyHub inbox)
   transcripts.py transcript Markdown, safe file names, save (never overwrites), search over turns
-  tts.py         Piper voices (download, load, one sentence -> WAV)
+  tts.py         local voices: Phonon (default) and Piper (download, load, a sentence -> streamed PCM / WAV)
   cli.py         `questioner ... --json` for Claude Code;  skill.md  the skill install-skill writes
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
   api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`

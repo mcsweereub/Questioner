@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
-import type { Company, LibraryItem, NotesResult, PrepQuestion, RoleDetail, Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult, CvSummary, ResourceKind } from "./types";
+import type { PcmResponse } from "./speech";
+import type { LocalEngine, Company, LibraryItem, NotesResult, PrepQuestion, RoleDetail, Catalogue, CompanyAdded, InformantCompany, InformantHit, CovrApplication, CovrExport, CovrStatus, Job, NotesExport, NotesStatus, TranscriptHit, Progress, TtsInfo, RecordingState, Resource, SessionDetail, SessionRow, Settings, Space, Status, SystemInfo, Turn, TurnEvent, VoiceInfo, VoiceResult, CvSummary, ResourceKind } from "./types";
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 
@@ -175,15 +176,27 @@ export function createApi(base: string, token?: string) {
     saveNotes: (sessionId: number, items: { segment_idx: number | null; topic: string }[]) =>
       call<{ notes_exports: NotesExport[] }>("POST", `/api/sessions/${sessionId}/notes`, { items }),
     tts: () => get<TtsInfo>("/api/tts"),
-    ttsPrepare: (voice: string) => call<{ status: string }>("POST", "/api/tts/prepare", { voice }),
-    ttsSpeak: async (text: string, voice: string, rate: number): Promise<ArrayBuffer> => {
+    ttsPrepare: (engine: LocalEngine, voice: string) => call<{ status: string }>("POST", "/api/tts/prepare", { engine, voice }),
+    /** A whole WAV (voice samples). */
+    ttsSpeak: async (engine: LocalEngine, text: string, voice: string, rate: number): Promise<ArrayBuffer> => {
       const r = await fetch(`${base}/api/tts/speak`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ text: text.slice(0, 2000), voice, rate }),
+        body: JSON.stringify({ engine, text: text.slice(0, 2000), voice, rate }),
       });
       if (!r.ok) throw new Error(await errorText(r));
       return r.arrayBuffer();
+    },
+    /** One sentence as raw 16-bit mono PCM, streamed as it's made (speech.ts plays it as it arrives). */
+    ttsStream: async (engine: LocalEngine, text: string, voice: string, rate: number, signal?: AbortSignal): Promise<PcmResponse> => {
+      const r = await fetch(`${base}/api/tts/stream`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ engine, text: text.slice(0, 2000), voice, rate }),
+        signal,
+      });
+      if (!r.ok || !r.body) throw new Error(r.ok ? "No audio" : await errorText(r));
+      return { sampleRate: Number(r.headers.get("X-Sample-Rate")) || 24000, body: r.body };
     },
 
     turnAudio: async (turnId: number): Promise<ArrayBuffer> => {

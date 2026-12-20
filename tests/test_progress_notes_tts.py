@@ -6,6 +6,7 @@ import io
 import json
 import wave
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -49,9 +50,55 @@ def piper(tmp_path):
     return p
 
 
+class FakeStream:
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    def __enter__(self):
+        return iter(self.chunks)
+
+    def __exit__(self, *a):
+        return False
+
+
+class FakePhononModel:
+    """ptts.TTS's surface: set_conditions and stream(text, voice=...) of float32 chunks."""
+
+    def __init__(self):
+        self.said: list[tuple[str, str]] = []
+        self.conditions: list[dict] = []
+
+    def set_conditions(self, c):
+        self.conditions.append(dict(c))
+
+    def stream(self, text, voice=None):
+        self.said.append((text, voice))
+        return FakeStream([np.full(1920, 0.5, dtype=np.float32), np.full(1920, -2.0, dtype=np.float32)])
+
+
 @pytest.fixture
-def client(store, fake_claude, live, piper):
-    app = create_app(store, token=TOKEN, complete=fake_claude, jobs=Jobs(synchronous=True), live=live, piper=piper)
+def phonon(tmp_path):
+    loads, downloads = [], []
+
+    def downloader(kind, filename, folder):
+        downloads.append((kind, filename))
+        (folder / filename).parent.mkdir(parents=True, exist_ok=True)
+        (folder / filename).write_bytes(b"x")
+
+    def loader(model_dir, catalog_dir):
+        loads.append((model_dir.name, catalog_dir.name))
+        return FakePhononModel()
+
+    folder = tmp_path / "phonon"
+    p = tts.Phonon(folder=lambda: folder, loader=loader, downloader=downloader)
+    p.loads, p.downloads = loads, downloads  # type: ignore[attr-defined]
+    return p
+
+
+@pytest.fixture
+def client(store, fake_claude, live, piper, phonon):
+    app = create_app(store, token=TOKEN, complete=fake_claude, jobs=Jobs(synchronous=True), live=live, piper=piper,
+                     phonon=phonon)
     with TestClient(app, base_url="http://127.0.0.1") as c:
         c.headers.update(AUTH)
         yield c
@@ -119,9 +166,13 @@ def test_save_to_notes(client, monkeypatch, tmp_path):
     assert bad.status_code == 422
 
 
+def engine_info(client, name):
+    return next(e for e in client.get("/api/tts").json()["engines"] if e["id"] == name)
+
+
 # -- Piper -----------------------------------------------------------------------------------------
 def test_piper_download_once_then_speak(client, piper):
-    v = client.get("/api/tts").json()
+    v = engine_info(client, "piper")
     assert v["available"] and {x["status"] for x in v["voices"]} == {"missing"}
     r = client.post("/api/tts/speak", json={"text": "Hello  there.", "voice": "en_GB-alba-medium", "rate": 1.2})
     assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
@@ -130,7 +181,7 @@ def test_piper_download_once_then_speak(client, piper):
     assert piper.model.said == ["Hello there."]
     client.post("/api/tts/speak", json={"text": "Again.", "voice": "en_GB-alba-medium"})
     assert piper.downloads == ["en_GB-alba-medium"] and piper.loads == ["en_GB-alba-medium.onnx"]  # kept loaded
-    st = {x["id"]: x["status"] for x in client.get("/api/tts").json()["voices"]}
+    st = {x["id"]: x["status"] for x in engine_info(client, "piper")["voices"]}
     assert st["en_GB-alba-medium"] == "loaded" and st["en_US-ryan-medium"] == "missing"
     assert client.post("/api/tts/speak", json={"text": "Hi", "voice": "xx_XX-nobody-medium"}).status_code == 422
 
@@ -141,14 +192,73 @@ def test_piper_download_failure_is_reported(client, piper):
     piper.downloader = broken
     r = client.post("/api/tts/speak", json={"text": "Hi", "voice": "en_US-ryan-medium"})
     assert r.status_code == 422 and "no network" in r.json()["detail"]
-    v = {x["id"]: x for x in client.get("/api/tts").json()["voices"]}["en_US-ryan-medium"]
+    v = {x["id"]: x for x in engine_info(client, "piper")["voices"]}["en_US-ryan-medium"]
     assert v["status"] == "error" and "no network" in v["error"]
 
 
 def test_settings_accept_the_voice_engine(client):
+    assert client.get("/api/settings").json()["settings"]["tts_engine"] == "phonon"  # the natural voice by default
     s = client.put("/api/settings", json={"tts_engine": "piper", "piper_voice": "en_US-ryan-medium"}).json()["settings"]
     assert s["tts_engine"] == "piper" and s["piper_voice"] == "en_US-ryan-medium"
+    s = client.put("/api/settings", json={"tts_engine": "phonon", "phonon_voice": "Elodie-Rose"}).json()["settings"]
+    assert s["tts_engine"] == "phonon" and s["phonon_voice"] == "Elodie-Rose"
     assert client.put("/api/settings", json={"tts_engine": "cloud"}).status_code == 422
+    assert client.put("/api/settings", json={"phonon_voice": "../x"}).status_code == 422
+
+
+# -- Phonon ----------------------------------------------------------------------------------------
+def test_phonon_downloads_model_once_and_each_voice(client, phonon):
+    v = engine_info(client, "phonon")
+    assert v["available"] and v["default"] == "Maeve" and {x["status"] for x in v["voices"]} == {"missing"}
+    r = client.post("/api/tts/speak", json={"engine": "phonon", "text": "Hello  there.", "voice": "Maeve"})
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(r.content)) as w:
+        assert w.getframerate() == 24000 and w.getnframes() == 3840
+        frames = np.frombuffer(w.readframes(3840), dtype="<i2")
+    assert frames[0] == 16383 and frames[-1] == -32767  # scaled, and clipped
+    client.post("/api/tts/speak", json={"engine": "phonon", "text": "Again.", "voice": "Edwin"})
+    assert phonon.loads == [("phonon-31m-en", "voices")]  # one model speaks with every voice
+    files = [f for _, f in phonon.downloads]
+    assert files.count("model.q8.gguf") == 1 and files.count("voices.jsonl") == 1
+    assert f"voices/{tts.PHONON_FILES['Edwin']}.safetensors" in files
+    assert phonon.model.said == [("Hello there.", "Maeve"), ("Again.", "Edwin")]
+    st = {x["id"]: x["status"] for x in engine_info(client, "phonon")["voices"]}
+    assert st["Edwin"] == "loaded" and st["Maeve"] == "ready" and st["Hugh"] == "missing"
+    assert client.post("/api/tts/speak", json={"engine": "phonon", "text": "Hi", "voice": "Nobody"}).status_code == 422
+
+
+def test_phonon_streams_pcm_as_it_is_made(client, phonon):
+    r = client.post("/api/tts/stream", json={"engine": "phonon", "text": "It cost £5.50, or 50p.", "voice": "Hugh",
+                                             "rate": 1.25})
+    assert r.status_code == 200 and r.headers["x-sample-rate"] == "24000"
+    assert len(r.content) == 3840 * 2
+    assert phonon.model.said == [("It cost 5 pounds 50, or 50 pence.", "Hugh")]
+    assert phonon.model.conditions == [{"duration_delta": -0.4}]  # faster
+    client.post("/api/tts/stream", json={"engine": "phonon", "text": "Same pace.", "voice": "Hugh", "rate": 1.25})
+    assert len(phonon.model.conditions) == 1  # only set when it changes
+    bad = client.post("/api/tts/stream", json={"engine": "phonon", "text": "Hi", "voice": "Nobody"})
+    assert bad.status_code == 422
+
+
+def test_phonon_failure_is_reported_before_any_audio(client, phonon):
+    def broken(kind, filename, folder):
+        raise OSError("no network")
+    phonon.downloader = broken
+    r = client.post("/api/tts/stream", json={"engine": "phonon", "text": "Hi", "voice": "Tilly"})
+    assert r.status_code == 422 and "no network" in r.json()["detail"]
+    v = {x["id"]: x for x in engine_info(client, "phonon")["voices"]}["Tilly"]
+    assert v["status"] == "error"
+
+
+def test_piper_streams_too(client, piper):
+    r = client.post("/api/tts/stream", json={"text": "Hello.", "voice": "en_GB-alba-medium"})
+    assert r.status_code == 200 and r.headers["x-sample-rate"] == "22050" and len(r.content) == 4410
+
+
+def test_speech_rate_to_phonon_duration():
+    assert tts.phonon_duration(1.0) == 0
+    assert tts.phonon_duration(1.4) < tts.phonon_duration(1.2) < 0 < tts.phonon_duration(0.8)
+    assert -0.6 <= tts.phonon_duration(9) and tts.phonon_duration(0.1) <= 0.6
 
 
 # -- the CLI's hand-off --------------------------------------------------------------------------

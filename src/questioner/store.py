@@ -215,7 +215,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "input_device": "",          # microphone name; "" = the system default
     "auto_end_seconds": 15,      # this much silence after you've spoken ends your turn
     "covr_dir": "",              # Covr's folder; "" = settings.default_covr_dir()
-    "tts_engine": "browser",     # browser (speechSynthesis) | piper (local neural voices, tts.py)
+    "tts_engine": "phonon",      # phonon (natural local voices) | piper (older local voices) | browser (speechSynthesis)
+    "phonon_voice": "Maeve",     # tts.PHONON_VOICES
     "piper_voice": "en_GB-alba-medium",
     "transcript_dir": "",        # where saved transcripts go; "" = settings.default_transcript_dir()
     "informant_dir": "",         # The Informant's folder; "" = settings.default_informant_dir()
