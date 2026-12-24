@@ -7,7 +7,7 @@ formerly MyHub, itself is C:\Code\Orpheus). Works standalone (`questioner-gui`) 
 `QuestionerModule`). Built from ../Covr's structure. PLAN.md holds the agreed design and build order.
 
 ## Rules
-- Keep `hubcontract.py` identical in behaviour to TheInformantGUI's copy, with no questioner imports.
+- Don't edit `hubcontract.py` here: it's a copy of `shared/hubcontract.py` in the Orpheus repo (`scripts/sync-contract.ps1` there updates it).
 - The session token is never optional and only accepted as the X-Hub-Token header (the turn stream is read
   with fetch(), never EventSource/WebSocket: HubGuard refuses websockets). CORS/framing only for explicit
   origins. Request bodies are strict pydantic models (extra="forbid", bounded).
