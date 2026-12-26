@@ -208,7 +208,7 @@ def test_questions_without_a_cv_dont_assume_a_background(client, fake_claude):
 
 def test_cv_titles_are_recognised():
     from questioner.store import looks_like_cv
-    assert looks_like_cv("Reuben_McSweeney_CV_v2") and looks_like_cv("Résumé 2026") and looks_like_cv("x", "my-cv.pdf")
+    assert looks_like_cv("Alex_Example_CV_v2") and looks_like_cv("Résumé 2026") and looks_like_cv("x", "my-cv.pdf")
     assert not looks_like_cv("CVS pharmacy advert") and not looks_like_cv("Job advert")
 
 
