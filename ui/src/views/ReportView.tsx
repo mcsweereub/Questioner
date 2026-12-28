@@ -5,7 +5,7 @@ import type { Delivery as DeliveryStats, Job, ReportItem, SessionDetail, Turn } 
 import { focusTurn } from "../focus";
 import { AskPanel } from "./AskPanel";
 import { NotesPanel } from "./NotesPanel";
-import { ErrorNote, JobPanel, MODE_NAMES, PageHead, Score, Spinner, dateTime, slot } from "../ui";
+import { ErrorNote, JobPanel, MODE_NAMES, PageHead, Score, Spinner, clock, dateTime, slot } from "../ui";
 
 export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessionId: number; onReopen: () => void }) {
   const api = useApi();
@@ -43,6 +43,8 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
   const answersReport = shell.catalogue?.modes.find((m) => m.key === session.mode)?.report === "answers";
   const keep = rep ? rep.items.filter((it) => it.reusable).length : 0;
   const sentCount = d.covr_exports.length;
+  // One-way practice: there's no talking to carry on, only questions not yet reached.
+  const unasked = session.setup.one_way ? session.setup.one_way.questions.length - turns.filter((t) => t.kind === "question").length : null;
 
   const regenerate = async () => {
     setError(null);
@@ -165,6 +167,30 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
             </section>
           </div>
 
+          {rep.timing && rep.timing.length > 0 && (
+            <section className="qst-card">
+              <h2>Time used</h2>
+              <p className="qst-muted qst-small">From the start of each answer to your last word, against the limit.</p>
+              <table className="qst-table qst-bars" aria-label="Time used per answer">
+                <tbody>
+                  {rep.timing.map((t) => (
+                    <tr key={t.turn}>
+                      <td>{t.question}</td>
+                      <td className="qst-bar-cell">
+                        <span className="qst-bar" style={{ width: `${(100 * t.used_seconds) / t.limit_seconds}%` }} />
+                      </td>
+                      <td className="num qst-nowrap">
+                        {clock(t.used_seconds * 1000)} of {clock(t.limit_seconds * 1000)}
+                        {t.ran_out ? " · ran out" : ""}
+                        {t.answered ? "" : " · no answer"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
+
           {rep.items.length > 0 && (
             <section>
               <div className="qst-row qst-label-row">
@@ -238,7 +264,7 @@ export function ReportView({ shell, sessionId, onReopen }: { shell: Shell; sessi
       </section>
 
       <div className="qst-row qst-mt">
-        <button onClick={reopen}>Carry on talking</button>
+        {unasked !== 0 && <button onClick={reopen}>{unasked === null ? "Carry on talking" : `Answer the remaining ${unasked === 1 ? "question" : `${unasked} questions`}`}</button>}
         {session.role_id ? (
           <button onClick={() => shell.go("interviews", session.role_id ?? undefined)}>Back to this interview's prep</button>
         ) : (

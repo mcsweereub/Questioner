@@ -27,7 +27,7 @@ export function useRecorder(api: Api, sessionId: number, onAutoEnd: () => void) 
           if (!alive) return;
           if (!r.recording || r.recording.id !== id.current) return;
           setRec(r.recording);
-          if (r.recording.auto_end && !fired) {
+          if ((r.recording.auto_end || r.recording.limit_reached) && !fired) {
             fired = true;
             autoEnd.current();
           }
@@ -41,8 +41,9 @@ export function useRecorder(api: Api, sessionId: number, onAutoEnd: () => void) 
     };
   }, [api, phase]);
 
-  const start = useCallback(async () => {
-    if (id.current) return;
+  /** True once listening. */
+  const start = useCallback(async (): Promise<boolean> => {
+    if (id.current) return true;
     setError(null);
     setPhase("starting");
     try {
@@ -50,9 +51,11 @@ export function useRecorder(api: Api, sessionId: number, onAutoEnd: () => void) 
       id.current = r.recording.id;
       setRec(r.recording);
       setPhase("listening");
+      return true;
     } catch (e) {
       setError(String((e as Error).message ?? e));
       setPhase("idle");
+      return false;
     }
   }, [api, sessionId]);
 

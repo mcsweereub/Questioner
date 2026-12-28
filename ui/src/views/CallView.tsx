@@ -4,18 +4,13 @@ import { useApi } from "../api";
 import { useRecorder } from "../recorder";
 import { Speaker, localVoice } from "../speech";
 import type { Session, Space, Turn, TurnEvent, VoiceInfo } from "../types";
-import { AutoText, ErrorNote, MODE_NAMES, Spinner, slot } from "../ui";
+import { AutoText, ErrorNote, MODE_NAMES, Spinner, clock, slot } from "../ui";
 
 type Phase = "loading" | "thinking" | "streaming" | "you";
 type TurnBody = { kind?: string; text?: string; spoken?: boolean; audio_ms?: number; lead_ms?: number | null; recording_id?: string };
 
 /** After Claude stops speaking, wait this long before opening the microphone (the speaker's tail). */
 const LISTEN_DELAY_MS = 350;
-
-function clock(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
 
 const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isContentEditable || ["TEXTAREA", "INPUT", "SELECT"].includes(el.tagName));
 

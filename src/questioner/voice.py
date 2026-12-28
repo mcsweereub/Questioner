@@ -331,7 +331,8 @@ class Recording:
     session_id: int
     transcriber: Transcriber
     vocab: str = ""
-    auto_end_seconds: int = AUTO_END_SECONDS
+    auto_end_seconds: int = AUTO_END_SECONDS  # 0 = silence never ends the answer
+    limit_ms: int = 0  # nothing after this is recorded (one-way mode); 0 = no limit
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     phrases: list[PhraseText] = field(default_factory=list)
     stopped: bool = False
@@ -342,6 +343,7 @@ class Recording:
         self.audio: list[np.ndarray] = []  # every final phrase, kept (in memory only) for the re-check
         self.reused = 0  # phrases whose provisional transcript was kept (for tests and tuning)
         self.segmenter = Segmenter(self._phrase)
+        self.room = self.limit_ms * SAMPLE_RATE // 1000 if self.limit_ms else None  # samples still allowed
         self.work: queue.Queue[tuple[PhraseText, np.ndarray] | None] = queue.Queue()
         self.lock = threading.Lock()
         self.worker = threading.Thread(target=self._transcribe_loop, daemon=True, name=f"questioner-stt-{self.id}")
@@ -350,7 +352,14 @@ class Recording:
     def feed(self, samples: np.ndarray) -> None:
         if not self.stopped:
             with self.lock:
+                if self.room is not None:
+                    samples = samples[:self.room]
+                    self.room -= len(samples)
                 self.segmenter.feed(samples)
+
+    @property
+    def limit_reached(self) -> bool:
+        return self.room == 0
 
     def _phrase(self, p: Phrase) -> bool:
         if p.provisional:
@@ -394,7 +403,8 @@ class Recording:
     @property
     def auto_end(self) -> bool:
         s = self.segmenter
-        return s.first_speech_ms is not None and not s.in_speech and s.silence_ms >= self.auto_end_seconds * 1000
+        return (self.auto_end_seconds > 0 and s.first_speech_ms is not None and not s.in_speech
+                and s.silence_ms >= self.auto_end_seconds * 1000)
 
     def text(self) -> str:
         return " ".join(p.text for p in self.phrases if p.text).strip()
@@ -404,6 +414,7 @@ class Recording:
         return {"id": self.id, "session_id": self.session_id, "level": round(s.level, 3), "speaking": s.in_speech,
                 "elapsed_ms": s.elapsed_ms, "silence_ms": s.silence_ms, "has_speech": s.first_speech_ms is not None,
                 "auto_end": self.auto_end, "auto_end_ms": self.auto_end_seconds * 1000,
+                "limit_ms": self.limit_ms, "limit_reached": self.limit_reached,
                 "pending": sum(1 for p in self.phrases if not p.done) + (1 if s.in_speech else 0),
                 "provisional": self.prov.text if self.prov and self.prov.done else "",
                 "text": self.text(), "errors": [p.error for p in self.phrases if p.error][-1:],
@@ -732,12 +743,13 @@ class Voice:
             threading.Thread(target=load, daemon=True, name="questioner-whisper").start()
 
     def start(self, session_id: int, *, model: str, device: str = "", vocab: str = "",
-              auto_end_seconds: int = AUTO_END_SECONDS) -> Recording:
+              auto_end_seconds: int = AUTO_END_SECONDS, limit_ms: int = 0) -> Recording:
         with self.lock:
             self._drop()
             self.transcriber.set_model(model)
             self.transcriber.load_in_background()
-            rec = Recording(session_id, self.transcriber, vocab=vocab, auto_end_seconds=auto_end_seconds)
+            rec = Recording(session_id, self.transcriber, vocab=vocab, auto_end_seconds=auto_end_seconds,
+                            limit_ms=limit_ms)
             try:
                 self.mic = self.mic_factory(find_device(device), rec.feed)
                 self.mic.start()

@@ -491,3 +491,13 @@
 .qst .qst-move > summary { cursor: pointer; }
 .qst .qst-cv .qst-banner { margin: 6px 0; }
 .qst .qst-prep-q > .qst-row { flex-wrap: nowrap; align-items: flex-start; }
+
+/* one-way (recorded) practice */
+.qst .qst-oneway .qst-card { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+.qst .qst-oneway-q { font-size: 1.35rem; line-height: 1.4; margin: 0; max-width: 60ch; }
+.qst .qst-oneway-clock { display: flex; align-items: baseline; gap: 12px; }
+.qst .qst-oneway-clock strong { font-size: 2.6rem; font-weight: 600; }
+.qst .qst-oneway-clock.low strong { color: var(--qst-danger); }
+.qst .qst-oneway-level { width: min(320px, 100%); height: 6px; border-radius: 3px; background: var(--qst-line); overflow: hidden; }
+.qst .qst-oneway-level span { display: block; height: 100%; background: var(--sp, var(--qst-accent)); transition: width .1s; }
+.qst .qst-oneway textarea { width: 100%; }

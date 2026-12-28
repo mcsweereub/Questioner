@@ -1,4 +1,4 @@
-export type ModeKey = "interview" | "discussion" | "teach" | "quiz" | "pitch" | "think_aloud";
+export type ModeKey = "interview" | "one_way" | "discussion" | "teach" | "quiz" | "pitch" | "think_aloud";
 
 export interface Settings {
   turn_model: string;
@@ -51,6 +51,9 @@ export interface RecordingState {
   has_speech: boolean;
   auto_end: boolean;
   auto_end_ms: number;
+  /** One-way mode: the answer's time limit (0 = none). */
+  limit_ms: number;
+  limit_reached: boolean;
   pending: number;
   text: string;
   errors: string[];
@@ -214,7 +217,7 @@ export interface Role {
   company_number: string;
   title: string;
   details: string;
-  setup: { mode?: ModeKey; length?: number; difficulty?: "gentle" | "realistic" | "tough"; focus?: string[]; use_prep?: boolean };
+  setup: { mode?: ModeKey; length?: number; difficulty?: "gentle" | "realistic" | "tough"; focus?: string[]; use_prep?: boolean; prep_seconds?: number; answer_seconds?: number; rerecord?: boolean };
   covr_application_id: number | null;
   covr_label: string;
   updated_at: string;
@@ -263,6 +266,8 @@ export interface Setup {
   feedback: "as_you_go" | "end";
   covr_application_id?: number | null;
   covr_label?: string;
+  /** One-way practice: the questions and timings. */
+  one_way?: { questions: string[]; prep_seconds: number; answer_seconds: number; rerecord: boolean };
 }
 
 export interface SessionRow {
@@ -327,6 +332,8 @@ export interface Report {
   topics: { title: string; summary: string; key_points: string[]; first_turn: number; last_turn: number; tags: string[] }[];
   next_steps: string[];
   delivery: Delivery;
+  /** One-way practice: time used against the limit, per question. */
+  timing?: { question: string; turn: number; used_seconds: number; limit_seconds: number; ran_out: boolean; answered: boolean }[];
   generated_at: string;
 }
 
@@ -474,7 +481,7 @@ export interface Turn {
   session_id: number;
   idx: number;
   speaker: "claude" | "you";
-  kind: "speech" | "start" | "hint" | "skip" | "wrap" | "retry";
+  kind: "speech" | "start" | "hint" | "skip" | "wrap" | "retry" | "question";
   text: string;
   spoken: number;
   audio_ms: number | null;

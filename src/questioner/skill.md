@@ -46,6 +46,8 @@ Every command prints one JSON object. If `ok` is false, `error.message` says why
    - `discussion`: a conversation about a topic.
    - `pitch`: they present and Claude asks questions.
    - `think_aloud`: they reason through a problem.
+   - `one_way`: a recorded-style (HireVue) interview with a timer and no interviewer. Interview prep only: needs
+     `--role-id` or `--employer` and `--role`, and the role must already have likely questions (made in the app).
 
    Leave the mode out to use the space's default.
 4. **Prepare it**:

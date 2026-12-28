@@ -5,7 +5,7 @@ import type { ModeKey, Resource, RubricItem, Space } from "../types";
 import { AutoText, ErrorNote, FileButton, LinesInput, PageHead, slot } from "../ui";
 
 /** The editable parts of a space, shared by the editor and "New space". */
-export function SpaceForm({ value, onChange, models }: { value: SpaceInput; onChange: (v: SpaceInput) => void; models: { id: string; label: string }[] }) {
+export function SpaceForm({ value, onChange, models, interview = false }: { value: SpaceInput; onChange: (v: SpaceInput) => void; models: { id: string; label: string }[]; interview?: boolean }) {
   const set = (patch: SpaceInput) => onChange({ ...value, ...patch });
   const modes = value.modes ?? [];
   const rubric = value.rubric ?? [];
@@ -18,6 +18,8 @@ export function SpaceForm({ value, onChange, models }: { value: SpaceInput; onCh
     { key: "quiz", name: "Quiz me" },
     { key: "pitch", name: "Pitch" },
     { key: "think_aloud", name: "Think aloud" },
+    // One-way practice needs a company and role, so only Interview prep offers it.
+    ...(interview ? [{ key: "one_way" as const, name: "One-way interview" }] : []),
   ];
   return (
     <>
@@ -228,7 +230,7 @@ export function SpaceView({ shell, spaceId }: { shell: Shell; spaceId: number })
       <ErrorNote error={error} onClose={() => setError(null)} />
       {space.archived && <div className="qst-banner">This space is hidden from the sidebar and home page.</div>}
 
-      <SpaceForm value={form} onChange={setForm} models={models} />
+      <SpaceForm value={form} onChange={setForm} models={models} interview={space.key === "interview"} />
 
       <section className="qst-card">
         <h2>What Claude remembers</h2>

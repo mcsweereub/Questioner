@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import claude, prompts
+from . import claude, one_way, prompts
 from .delivery import answers, delivery
 from .jobs import Job, JobError
 from .store import Store, now
@@ -51,6 +51,8 @@ def build(store: Store, complete, session_id: int, job: Job | None = None) -> di
     data = rep.model_dump()
     memory = data.pop("memory", "").strip()
     data["delivery"] = stats
+    if session["mode"] == one_way.MODE:
+        data["timing"] = one_way.timing(turns)
     data["generated_at"] = now()
     store.update_session(session_id, {"report": data, "report_model": model, "report_error": "", "status": "reported",
                                       "title": rep.title.strip()[:120] or session["title"]})

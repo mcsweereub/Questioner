@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import claude, covr, informant, interviews, prompts
+from . import claude, covr, informant, interviews, one_way, prompts
 from .spaces import MODES
 from .store import Store
 
@@ -21,7 +21,8 @@ class ActionError(Exception):
 def create_session(store: Store, space: dict[str, Any], mode: str, setup: dict[str, Any]) -> dict[str, Any]:
     """setup: focus, resource_ids, context, length, difficulty, feedback (+ covr_application_id, covr_label).
     With role_id (Interview prep): the role's resources, its details as the context unless given, and (with
-    use_prep, the default) its prepared questions and your bullets."""
+    use_prep, the default) its prepared questions and your bullets.
+    One-way mode needs a role with likely questions; it also takes prep_seconds, answer_seconds, rerecord."""
     if mode not in space["modes"]:
         raise ActionError(f"{space['name']} doesn't offer the {mode} mode (it has: {', '.join(space['modes'])}).")
     setup = dict(setup)
@@ -29,6 +30,10 @@ def create_session(store: Store, space: dict[str, Any], mode: str, setup: dict[s
     if setup.get("role_id") and not role:
         raise ActionError("That interview no longer exists.")
     use_prep = setup.pop("use_prep", True)
+    timed = {k: setup.pop(k, None) for k in ("prep_seconds", "answer_seconds", "rerecord")}
+    is_one_way = mode == one_way.MODE
+    if is_one_way and not role:
+        raise ActionError("One-way practice is for a saved interview: pick a company and role in Interview prep.")
     own = {r["id"]: r for r in store.resources(space["id"])}
     if role:
         own.update({r["id"]: r for r in store.role_resources(role["id"])})
@@ -36,17 +41,30 @@ def create_session(store: Store, space: dict[str, Any], mode: str, setup: dict[s
         setup["context"] = (setup.get("context") or "").strip() or interviews.practice_context(role)
         if role.get("covr_application_id") and not setup.get("covr_application_id"):
             setup["covr_application_id"], setup["covr_label"] = role["covr_application_id"], role.get("covr_label") or ""
-        setup["prep"] = interviews.prep_snapshot(store, role["id"]) if use_prep else []
-        store.update_role(role["id"], {"setup": {k: setup.get(k) for k in ("mode", "length", "difficulty", "focus")}
-                                       | {"mode": mode, "use_prep": bool(use_prep)}})
+        # One-way questions always come from the prepared list, so your bullets always go with them.
+        setup["prep"] = interviews.prep_snapshot(store, role["id"]) if use_prep or is_one_way else []
+        # One-way has no difficulty or focus choice: leave what the other modes remembered.
+        chosen_keys = ("length",) if is_one_way else ("length", "difficulty", "focus")
+        remembered = {**role["setup"], **{k: setup.get(k) for k in chosen_keys}, "mode": mode}
+        if is_one_way:
+            questions = one_way.pick_questions(store, role["id"], int(setup.get("length") or one_way.QUESTIONS))
+            if not questions:
+                raise ActionError("This interview has no likely questions yet: work them out first (step 2).")
+            cfg = one_way.config(timed, role["setup"], questions)
+            setup[one_way.MODE] = cfg
+            setup["focus"] = []
+            remembered.update({k: v for k, v in cfg.items() if k != "questions"})
+        else:
+            remembered["use_prep"] = bool(use_prep)
+        store.update_role(role["id"], {"setup": remembered})
     else:
         setup.pop("role_id", None)
     chosen = [own[i] for i in setup.get("resource_ids") or [] if i in own]
     setup["resource_ids"] = [r["id"] for r in chosen]
     setup["focus"] = [f.strip()[:80] for f in setup.get("focus") or [] if f.strip()]
     settings = store.settings()
-    system = prompts.conversation_system(space, mode, setup, chosen, spelling=settings.get("spelling", "british"),
-                                         name=settings.get("name", ""))
+    system = "" if is_one_way else prompts.conversation_system(
+        space, mode, setup, chosen, spelling=settings.get("spelling", "british"), name=settings.get("name", ""))
     turn_model = claude.choose_turn_model(space.get("turn_model"), settings.get("turn_model"))
     title = f"{role['company']} · {role['title']}" if role else f"{space['name']} · {MODES[mode].name}"
     return store.add_session(space=space, mode=mode, setup=setup, system=system, turn_model=turn_model, title=title,

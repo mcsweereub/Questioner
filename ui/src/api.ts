@@ -106,7 +106,7 @@ export function createApi(base: string, token?: string) {
     deleteResource: (id: number) => call<{ ok: boolean }>("DELETE", `/api/resources/${id}`),
 
     sessions: (spaceId?: number) => get<{ sessions: SessionRow[] }>("/api/sessions", { space_id: spaceId }),
-    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string; covr_application_id?: number | null; covr_label?: string; role_id?: number | null; use_prep?: boolean }) =>
+    startSession: (body: { space_id: number; mode: string; focus: string[]; resource_ids: number[]; context: string; length: number; difficulty: string; feedback: string; covr_application_id?: number | null; covr_label?: string; role_id?: number | null; use_prep?: boolean; prep_seconds?: number; answer_seconds?: number; rerecord?: boolean }) =>
       call<SessionDetail & { notes?: NotesResult }>("POST", "/api/sessions", body),
     fileSession: (id: number, role_id: number | null) => call<unknown>("POST", `/api/sessions/${id}/file`, { role_id }),
 
@@ -134,6 +134,9 @@ export function createApi(base: string, token?: string) {
     session: (id: number) => get<SessionDetail>(`/api/sessions/${id}`),
     renameSession: (id: number, title: string) => call<unknown>("PUT", `/api/sessions/${id}`, { title }),
     turn,
+    /** One-way practice: store question number `question` and your answer (no Claude call). */
+    answerOneWay: (sessionId: number, body: { question: number; text: string; spoken?: boolean; audio_ms?: number; lead_ms?: number | null; used_ms?: number; recording_id?: string }) =>
+      call<{ turns: Turn[] }>("POST", `/api/sessions/${sessionId}/answer`, body),
     correctTurn: (id: number, text: string) => call<{ turn: Turn }>("PUT", `/api/turns/${id}`, { text }),
     endSession: (id: number, report = true) => call<SessionDetail>("POST", `/api/sessions/${id}/end`, { report }),
     rerunReport: (id: number) => call<JobRes>("POST", `/api/sessions/${id}/report`),
