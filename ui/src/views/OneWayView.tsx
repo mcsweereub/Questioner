@@ -29,6 +29,7 @@ export function OneWayView({ shell, sessionId, onEnded }: { shell: Shell; sessio
   const [error, setError] = useState<string | null>(null);
   const [ending, setEnding] = useState(false);
   const finishing = useRef(false);
+  const closing = useRef(false); // the session is being ended: no timer may open the microphone or save
   const finishRef = useRef<() => void>(() => undefined);
   const mic = useRecorder(api, sessionId, () => finishRef.current());
 
@@ -78,6 +79,7 @@ export function OneWayView({ shell, sessionId, onEnded }: { shell: Shell; sessio
   };
 
   const startAnswer = async () => {
+    if (closing.current) return;
     finishing.current = false;
     setSince(Date.now());
     setNow(Date.now());
@@ -107,7 +109,7 @@ export function OneWayView({ shell, sessionId, onEnded }: { shell: Shell; sessio
   };
 
   const finish = async () => {
-    if (finishing.current || stage !== "answer" || !cfg) return;
+    if (closing.current || finishing.current || stage !== "answer" || !cfg) return;
     finishing.current = true;
     if (typed) {
       const t: Take = { text: draft.trim(), used_ms: Math.min(limitMs, Date.now() - since) };
@@ -164,6 +166,7 @@ export function OneWayView({ shell, sessionId, onEnded }: { shell: Shell; sessio
     const midway = stage === "answer" || stage === "review" || stage === "failed";
     if (!done && midway && !window.confirm("End now? The answer you're working on is lost.")) return;
     if (!answered && !window.confirm("You haven't answered anything yet. End without a report?")) return;
+    closing.current = true;
     setEnding(true);
     mic.cancel();
     try {
@@ -173,6 +176,8 @@ export function OneWayView({ shell, sessionId, onEnded }: { shell: Shell; sessio
     } catch (e) {
       setError(String((e as Error).message ?? e));
       setEnding(false);
+      closing.current = false;
+      if (stage === "prep" || stage === "answer") startPrep(); // the recording was thrown away
     }
   };
 

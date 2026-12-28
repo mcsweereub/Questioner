@@ -45,7 +45,11 @@ def test_setup_takes_the_likely_questions_and_default_timings(store, client):
 
 def test_timings_are_remembered_for_the_role_and_other_modes_keep_them(store, client):
     rid = make_role(store, client)
-    start(client, rid, prep_seconds=45, answer_seconds=90, rerecord=True)
+    client.post("/api/sessions", json={"space_id": space_id(client), "mode": "interview", "role_id": rid,
+                                       "focus": ["Technical"], "difficulty": "tough"})
+    one = start(client, rid, prep_seconds=45, answer_seconds=90, rerecord=True).json()["session"]["setup"]
+    assert one["focus"] == [] and store.role(rid)["setup"]["focus"] == ["Technical"]
+    assert store.role(rid)["setup"]["difficulty"] == "tough"
     client.post("/api/sessions", json={"space_id": space_id(client), "mode": "interview", "role_id": rid, "use_prep": False})
     remembered = store.role(rid)["setup"]
     assert remembered["answer_seconds"] == 90 and remembered["use_prep"] is False and remembered["mode"] == "interview"

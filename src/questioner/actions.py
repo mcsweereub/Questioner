@@ -43,13 +43,16 @@ def create_session(store: Store, space: dict[str, Any], mode: str, setup: dict[s
             setup["covr_application_id"], setup["covr_label"] = role["covr_application_id"], role.get("covr_label") or ""
         # One-way questions always come from the prepared list, so your bullets always go with them.
         setup["prep"] = interviews.prep_snapshot(store, role["id"]) if use_prep or is_one_way else []
-        remembered = {**role["setup"], **{k: setup.get(k) for k in ("length", "difficulty", "focus")}, "mode": mode}
+        # One-way has no difficulty or focus choice: leave what the other modes remembered.
+        chosen_keys = ("length",) if is_one_way else ("length", "difficulty", "focus")
+        remembered = {**role["setup"], **{k: setup.get(k) for k in chosen_keys}, "mode": mode}
         if is_one_way:
             questions = one_way.pick_questions(store, role["id"], int(setup.get("length") or one_way.QUESTIONS))
             if not questions:
                 raise ActionError("This interview has no likely questions yet: work them out first (step 2).")
             cfg = one_way.config(timed, role["setup"], questions)
             setup[one_way.MODE] = cfg
+            setup["focus"] = []
             remembered.update({k: v for k, v in cfg.items() if k != "questions"})
         else:
             remembered["use_prep"] = bool(use_prep)
