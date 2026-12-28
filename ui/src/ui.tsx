@@ -45,12 +45,19 @@ export function dateTime(iso: string | null | undefined): string {
 
 export const MODE_NAMES: Record<ModeKey, string> = {
   interview: "Interview",
+  one_way: "One-way interview",
   discussion: "Discussion",
   teach: "Teach me",
   quiz: "Quiz me",
   pitch: "Pitch",
   think_aloud: "Think aloud",
 };
+
+/** Milliseconds as m:ss. */
+export function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
 
 /** A space's colour (palette slot 0..7) as a CSS variable. */
 export const slot = (n: number | null | undefined) => `var(--qst-p${Math.max(0, Math.min(7, n ?? 0))})`;

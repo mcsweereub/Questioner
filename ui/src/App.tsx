@@ -8,6 +8,7 @@ import { HistoryView } from "./views/HistoryView";
 import { HomeView } from "./views/HomeView";
 import { InterviewsView } from "./views/InterviewsView";
 import { NewSpaceView } from "./views/NewSpaceView";
+import { OneWayView } from "./views/OneWayView";
 import { ProgressView } from "./views/ProgressView";
 import { ReportView } from "./views/ReportView";
 import { SettingsView } from "./views/SettingsView";
@@ -215,12 +216,17 @@ export function App({ navigate, initialView }: { navigate?: (appId: string, path
 function SessionView({ shell, sessionId }: { shell: Shell; sessionId: number }) {
   const api = useApi();
   const [live, setLive] = useState<boolean | null>(null);
+  const [oneWay, setOneWay] = useState(false);
   useEffect(() => {
     api.session(sessionId).then(
-      (d) => setLive(d.session.status === "live"),
+      (d) => {
+        setOneWay(d.session.mode === "one_way");
+        setLive(d.session.status === "live");
+      },
       () => setLive(false),
     );
   }, [api, sessionId]);
   if (live === null) return null;
+  if (live && oneWay) return <OneWayView shell={shell} sessionId={sessionId} onEnded={() => setLive(false)} />;
   return live ? <CallView shell={shell} sessionId={sessionId} onEnded={() => setLive(false)} /> : <ReportView shell={shell} sessionId={sessionId} onReopen={() => setLive(true)} />;
 }

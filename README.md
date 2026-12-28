@@ -13,6 +13,7 @@ interviewer, peer, tutor or panel, and you get a report at the end.
   - **Quiz me**: short questions on your resources or focus areas.
   - **Pitch**: you present, then get the hard questions.
   - **Think aloud**: Claude asks clarifying questions and doesn't solve the problem for you.
+  - **One-way interview** (Interview prep): recorded-style practice against the clock, with nobody replying.
 - **Resources**: paste or upload (.pdf, .docx, .txt, .md) a job advert, your CV, notes or a brief, and choose
   which ones each session uses.
 - **The call**: Claude's replies stream in and are read aloud sentence by sentence. Hint, skip, wrap up,
@@ -47,6 +48,20 @@ sub-tab. A role is a saved interview you come back to, in three steps:
    because Notes only accepts additions.
 3. **Practise**: the interviewer works some of your prepared questions in among its own, and the report says
    whether you used your points. Every practice interview for the role is listed there with its score.
+
+**One-way interview** practises recorded (HireVue-style) interviews. Choose it at the Practise step:
+- Questions come from the role's likely questions, ones you haven't practised this way first (if there are
+  none yet, Claude works them out before the start). The slider sets how many.
+- A short tip card, then for each question: time to prepare (30 s by default), after which recording starts
+  by itself with a countdown (2 minutes by default) and stops at the limit. Press Space or **Done** to finish
+  early. Silence doesn't end an answer. Both times are adjustable and remembered for the role.
+- No follow-ups, hints or acknowledgements, and Claude isn't called until the report. One attempt per answer
+  unless you tick **Allow me to record an answer again**. (If nothing at all was heard you can try again.)
+- The report is the usual answers report plus the time you used against the limit for each question. Scores
+  are about your content against the rubric; they don't predict what an employer's software would say.
+- Audio only: nothing is filmed. Without a microphone you type your answers against the same clock.
+
+Why it works this way: `research/interview-preparation/one-way-video.md` in claude-config.
 
 Creating the same role at the same company again opens the existing one. Past sessions from before
 interviews were filed by company can be filed under a role (or a new interview made for them) from the
@@ -104,9 +119,10 @@ session it prepared.
 
 ```
 src/questioner/
-  spaces.py      built-in spaces (stable keys) and the six modes with their instructions
+  spaces.py      built-in spaces (stable keys) and the modes with their instructions
   prompts.py     the call's system prompt, the report's prompt and schema, the space-draft schema
   claude.py      your Claude Code: complete() (structured) and Conversation (one streaming process per call)
+  one_way.py     one-way (recorded) practice: question choice, timed answers, time used
   live.py        live calls: turns, streaming events, resume after a dropped process, idle clean-up
   report.py      the report job: delivery stats + Claude's feedback, topics, updated space memory
   delivery.py    measured delivery: answer lengths, filler words, pace
@@ -123,7 +139,7 @@ src/questioner/
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
   api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
-ui/src/          React + Vite: views/ Home, Setup, Call, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
+ui/src/          React + Vite: views/ Home, Setup, Call, One-way, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
 manifest.json    hub contract v1
 ```

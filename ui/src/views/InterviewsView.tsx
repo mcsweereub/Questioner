@@ -24,6 +24,9 @@ async function covrApplications(api: ReturnType<typeof useApi>): Promise<CovrApp
 const errText = (e: unknown) => String((e as Error)?.message ?? e);
 type RoleOption = { id: number; label: string };
 const CV_FILES = ".pdf,.docx,.txt,.md";
+const PREP_TIMES = [10, 15, 30, 45, 60, 90, 120, 180];
+const ANSWER_TIMES = [30, 45, 60, 90, 120, 180, 240, 300];
+const duration = (s: number) => (s < 60 || s % 30 ? `${s} seconds` : `${s / 60} ${s === 60 ? "minute" : "minutes"}`);
 const chars = (n: number) => (n < 1000 ? `${n} chars` : `${Math.round(n / 1000)}k chars`);
 
 /** Interview prep: a tab per company, a sub-tab per role there. Each role is a saved interview you come back
@@ -993,6 +996,11 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const counts = offered.find((m) => m.key === mode)?.counts ?? "questions";
+  const oneWay = mode === "one_way";
+  const [prepSeconds, setPrepSeconds] = useState(role.setup.prep_seconds ?? 30);
+  const [answerSeconds, setAnswerSeconds] = useState(role.setup.answer_seconds ?? 120);
+  const [rerecord, setRerecord] = useState(role.setup.rerecord ?? false);
+  const [job, setJob] = useState<Job | null>(null); // one-way with no questions yet: working them out
   const answered = questions.filter((q) => q.bullets.trim()).length;
   const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
@@ -1000,7 +1008,8 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
     setStarting(true);
     setError(null);
     try {
-      const r = await api.startSession({ space_id: space.id, mode, focus, resource_ids: chosen, context: "", length, difficulty, feedback: "as_you_go", role_id: role.id, use_prep: usePrep });
+      const timings = oneWay ? { prep_seconds: prepSeconds, answer_seconds: answerSeconds, rerecord } : {};
+      const r = await api.startSession({ space_id: space.id, mode, focus, resource_ids: chosen, context: "", length, difficulty, feedback: "as_you_go", role_id: role.id, use_prep: usePrep, ...timings });
       shell.changed();
       shell.go("session", r.session.id);
     } catch (e) {
@@ -1008,6 +1017,18 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
       setStarting(false);
     }
   };
+
+  const workOutThenStart = async () => {
+    setStarting(true);
+    setError(null);
+    try {
+      setJob((await api.generateQuestions(role.id)).job);
+    } catch (e) {
+      setError(errText(e));
+      setStarting(false);
+    }
+  };
+  const needsQuestions = oneWay && questions.length === 0;
 
   return (
     <>
@@ -1030,18 +1051,49 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
             {counts === "minutes" ? `About ${length} minutes` : `About ${length} questions`}
             <input type="range" min={counts === "minutes" ? 5 : 2} max={counts === "minutes" ? 45 : 15} step={1} value={length} onChange={(e) => setLength(Number(e.target.value))} />
           </label>
-          <div>
-            <span className="qst-label-text">Difficulty</span>
-            <div className="qst-seg" role="radiogroup" aria-label="Difficulty">
-              {DIFFICULTY.map((x) => (
-                <button key={x.key} className={difficulty === x.key ? "on" : ""} aria-pressed={difficulty === x.key} onClick={() => setDifficulty(x.key)}>
-                  {x.label}
-                </button>
-              ))}
+          {oneWay ? (
+            <>
+              <label>
+                Time to prepare
+                <select value={prepSeconds} onChange={(e) => setPrepSeconds(Number(e.target.value))}>
+                  {[...new Set([...PREP_TIMES, prepSeconds])].sort((a, b) => a - b).map((s) => (
+                    <option key={s} value={s}>
+                      {duration(s)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Time to answer
+                <select value={answerSeconds} onChange={(e) => setAnswerSeconds(Number(e.target.value))}>
+                  {[...new Set([...ANSWER_TIMES, answerSeconds])].sort((a, b) => a - b).map((s) => (
+                    <option key={s} value={s}>
+                      {duration(s)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </>
+          ) : (
+            <div>
+              <span className="qst-label-text">Difficulty</span>
+              <div className="qst-seg" role="radiogroup" aria-label="Difficulty">
+                {DIFFICULTY.map((x) => (
+                  <button key={x.key} className={difficulty === x.key ? "on" : ""} aria-pressed={difficulty === x.key} onClick={() => setDifficulty(x.key)}>
+                    {x.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
         </div>
-        {space.focus_areas.length > 0 && (
+        {oneWay && (
+          <label className="qst-check qst-mt">
+            <input type="checkbox" checked={rerecord} onChange={(e) => setRerecord(e.target.checked)} />
+            Allow me to record an answer again
+          </label>
+        )}
+        {!oneWay && space.focus_areas.length > 0 && (
           <>
             <h4>Focus areas</h4>
             <div className="qst-chips">
@@ -1054,10 +1106,17 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
             </div>
           </>
         )}
-        <label className="qst-check qst-mt">
-          <input type="checkbox" checked={usePrep && questions.length > 0} disabled={questions.length === 0} onChange={(e) => setUsePrep(e.target.checked)} />
-          {questions.length ? `Ask some of my ${questions.length} prepared questions (${answered} answered)` : "No prepared questions yet (step 2)"}
-        </label>
+        {oneWay && (
+          <p className="qst-muted qst-small qst-mt">
+            {questions.length ? `Questions come from your ${questions.length} likely questions (step 2), ones you haven't practised this way first.` : "Claude will work out the likely questions first (about a minute)."}
+          </p>
+        )}
+        {!oneWay && (
+          <label className="qst-check qst-mt">
+            <input type="checkbox" checked={usePrep && questions.length > 0} disabled={questions.length === 0} onChange={(e) => setUsePrep(e.target.checked)} />
+            {questions.length ? `Ask some of my ${questions.length} prepared questions (${answered} answered)` : "No prepared questions yet (step 2)"}
+          </label>
+        )}
         {resources.length > 0 && (
           <>
             <h4>Resources Claude can draw on</h4>
@@ -1077,12 +1136,25 @@ function PractiseCard({ shell, space, detail, roles, onNewFor, onMoved }: { shel
           </>
         )}
         <div className="qst-start">
-          <button className="qst-primary qst-big" onClick={start} disabled={starting}>
-            {starting ? <Spinner /> : null} Start practice interview
+          <button className="qst-primary qst-big" onClick={needsQuestions ? workOutThenStart : start} disabled={starting || (needsQuestions && detail.generating)}>
+            {starting ? <Spinner /> : null} {needsQuestions ? "Work out the questions and start" : oneWay ? "Start one-way practice" : "Start practice interview"}
           </button>
+          {job && (
+            <JobPanel
+              job={job}
+              onEnd={(j) => {
+                setJob(null);
+                if (j.state === "done") start();
+                else {
+                  setStarting(false);
+                  setError(j.error ?? "The questions couldn't be worked out.");
+                }
+              }}
+            />
+          )}
           <p className="qst-muted qst-small">
             {detail.notes.available && detail.notes.pending ? "Your new answers are saved to Orpheus Notes as it starts. " : ""}
-            {shell.status?.settings.voice_input ? "Claude speaks first. Answer out loud, then press Space." : "Claude speaks first. Type your answers and press Enter."}
+            {oneWay ? "No interviewer: each question appears on screen and you answer against the clock. Feedback comes in the report." : shell.status?.settings.voice_input ? "Claude speaks first. Answer out loud, then press Space." : "Claude speaks first. Type your answers and press Enter."}
           </p>
         </div>
       </section>
