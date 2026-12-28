@@ -48,4 +48,7 @@ def delivery(turns: list[dict[str, Any]]) -> dict[str, Any]:
                         "lead_seconds": round(t["lead_ms"] / 1000, 1) if t.get("lead_ms") is not None else None}
                        for t, c in zip(ans, counts, strict=True)],
     }
+    for row, t in zip(out["per_answer"], ans, strict=True):
+        if t.get("limit_ms"):  # one-way mode: time used against the limit
+            row |= {"used_seconds": round((t.get("used_ms") or 0) / 1000), "limit_seconds": round(t["limit_ms"] / 1000)}
     return out

@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS turns (
   heard_by TEXT NOT NULL DEFAULT '',         -- the model of the last re-check (large-v3-turbo...)
   doubts TEXT NOT NULL DEFAULT '[]',         -- JSON: words the speech model was unsure of
   fixes TEXT NOT NULL DEFAULT '[]',          -- JSON: Claude's fixes [{heard, meant, why}] (fixes.py)
+  used_ms INTEGER,                           -- one-way mode: time used (start of answer to last word)
+  limit_ms INTEGER,                          -- one-way mode: the answer's time limit
   UNIQUE(session_id, idx)
 );
 CREATE TABLE IF NOT EXISTS segments (
@@ -250,6 +252,7 @@ class Store:
         self._migrate()
         self.db.commit()
         self.seed_builtins()
+        self._add_new_modes()
 
     def _migrate(self) -> None:
         """Columns added after the first release."""
@@ -260,6 +263,9 @@ class Store:
                           ("doubts", "TEXT NOT NULL DEFAULT '[]'"), ("fixes", "TEXT NOT NULL DEFAULT '[]'")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} {decl}")
+        for col in ("used_ms", "limit_ms"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE turns ADD COLUMN {col} INTEGER")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
         if "covr_draft" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN covr_draft TEXT NOT NULL DEFAULT ''")
@@ -346,6 +352,18 @@ class Store:
         for b in catalogue.BUILTIN:
             if b.key not in have:
                 self.add_space(catalogue.template(b))
+
+    def _add_new_modes(self) -> None:
+        """A seeded space keeps its own mode list, so a mode added later is put into it, once (if you
+        then untick it, it stays off)."""
+        if self.meta("one_way_added"):
+            return
+        for s in self.spaces():
+            if s.get("key") == "interview" and "one_way" not in s["modes"]:
+                modes = list(s["modes"])
+                modes.insert(modes.index("interview") + 1 if "interview" in modes else len(modes), "one_way")
+                self.update_space(s["id"], {"modes": modes})
+        self.set_meta("one_way_added", 1)
 
     def spaces(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
         sql = ("SELECT s.*, (SELECT COUNT(*) FROM sessions x WHERE x.space_id = s.id) AS session_count,"
@@ -656,13 +674,15 @@ class Store:
         return self._turn_row(self.one("SELECT * FROM turns WHERE id = ?", (turn_id,)))
 
     def add_turn(self, session_id: int, speaker: str, text: str, *, kind: str = "speech", spoken: bool = False,
-                 audio_ms: int | None = None, lead_ms: int | None = None, error: str = "") -> dict[str, Any]:
+                 audio_ms: int | None = None, lead_ms: int | None = None, error: str = "",
+                 used_ms: int | None = None, limit_ms: int | None = None) -> dict[str, Any]:
         t = now()
         with self.lock:
             r = self.one("SELECT COALESCE(MAX(idx), 0) + 1 AS n FROM turns WHERE session_id = ?", (session_id,))
             tid = self.write("INSERT INTO turns(session_id, idx, speaker, kind, text, spoken, audio_ms, lead_ms, error,"
-                             " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                             (session_id, r["n"] if r else 1, speaker, kind, text, int(spoken), audio_ms, lead_ms, error, t, t))
+                             " used_ms, limit_ms, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (session_id, r["n"] if r else 1, speaker, kind, text, int(spoken), audio_ms, lead_ms, error,
+                              used_ms, limit_ms, t, t))
         return self.turn(tid)  # type: ignore[return-value]
 
     def update_turn(self, turn_id: int, values: dict[str, Any]) -> dict[str, Any] | None:

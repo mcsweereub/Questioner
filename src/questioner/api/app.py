@@ -32,6 +32,7 @@ from .. import (
     informant,
     interviews,
     notes,
+    one_way,
     progress,
     prompts,
     report,
@@ -51,7 +52,7 @@ MODEL = r"^([A-Za-z0-9._:\[\]-]{1,100})?$"
 PIPER_VOICE = r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$"
 PHONON_VOICE = r"^[A-Za-z][A-Za-z-]{0,40}$"
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
-ModeKey = Literal["interview", "discussion", "teach", "quiz", "pitch", "think_aloud"]
+ModeKey = Literal["interview", "one_way", "discussion", "teach", "quiz", "pitch", "think_aloud"]
 Short = Field(max_length=200)
 
 
@@ -206,6 +207,9 @@ class SessionIn(Strict):
     covr_label: str = Field(default="", max_length=200)
     role_id: int | None = None  # Interview prep: practise for this company and role
     use_prep: bool = True       # bring the role's prepared questions (and your bullets, for the report)
+    prep_seconds: int | None = Field(default=None, ge=5, le=300)     # one-way mode; None = as last time
+    answer_seconds: int | None = Field(default=None, ge=15, le=600)
+    rerecord: bool | None = None
 
 
 class TurnIn(Strict):
@@ -215,6 +219,17 @@ class TurnIn(Strict):
     audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
     lead_ms: int | None = Field(default=None, ge=0, le=3_600_000)
     recording_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")  # spoken: re-check it afterwards
+
+
+class AnswerIn(Strict):
+    """One-way mode: your answer to question number `question` (from 0; empty text = no answer)."""
+    question: int = Field(ge=0, le=60)
+    text: str = Field(default="", max_length=20_000)
+    spoken: bool = False
+    audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    lead_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    used_ms: int | None = Field(default=None, ge=0, le=3_600_000)  # typed answers only
+    recording_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")
 
 
 class VoiceStartIn(Strict):
@@ -563,6 +578,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         v = {k: s[k] for k in ("description", "persona", "modes", "default_mode", "rubric", "focus_areas",
                                "context_label", "turn_model", "report_model", "color")}
         v["name"] = f"{s['name']} (copy)"[:60]
+        v["modes"] = [m for m in v["modes"] if m != one_way.MODE] or ["interview"]  # Interview prep only
+        v["default_mode"] = v["default_mode"] if v["default_mode"] in v["modes"] else v["modes"][0]
         new = store.add_space(v)
         for r in store.resources(space_id):
             store.add_resource(new["id"], r["title"], r["text"], filename=r["filename"], use_by_default=r["use_by_default"])
@@ -622,7 +639,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             s = actions.create_session(store, space, body.mode, body.model_dump(exclude={"space_id", "mode"}))
         except actions.ActionError as e:
             raise HTTPException(422, str(e)) from e
-        calls.warm(s)
+        if s["mode"] != one_way.MODE:  # one-way has no live call
+            calls.warm(s)
         out = session_detail(s)
         if body.role_id is not None:
             # Your prepared answers go to Notes as you start practising (new and changed ones only).
@@ -829,6 +847,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         s = session_or_404(session_id)
         if s["status"] != "live":
             raise HTTPException(409, "This session has ended.")
+        if s["mode"] == one_way.MODE:
+            raise HTTPException(409, "One-way practice has no live call.")
         if body.kind == "speech" and not body.text.strip():
             raise HTTPException(422, "Say or type something first.")
         try:
@@ -844,6 +864,21 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
                 yield (json.dumps(ev) + "\n").encode()
 
         return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+    @app.post("/api/sessions/{session_id}/answer")
+    def answer(session_id: int, body: AnswerIn) -> dict[str, Any]:
+        """One-way practice: store a question and your answer. Claude isn't called."""
+        s = session_or_404(session_id)
+        if s["status"] != "live":
+            raise HTTPException(409, "This session has ended.")
+        try:
+            turns = one_way.record_answer(store, s, body.question, text=body.text, spoken=body.spoken,
+                                          audio_ms=body.audio_ms, lead_ms=body.lead_ms, used_ms=body.used_ms)
+        except one_way.OneWayError as e:
+            raise HTTPException(409, str(e)) from e
+        if body.recording_id:
+            keep_answer(body.recording_id, session_id, turns[1]["id"])
+        return {"turns": turns}
 
     # -- the transcript's accuracy: fixes, re-checks from recordings, playback ---------------------
     @app.post("/api/sessions/{session_id}/transcript/fix")
@@ -1311,10 +1346,14 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         settings = store.settings()
         mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
         vocab = session_vocab(s)
+        auto_end, limit_ms = int(settings.get("auto_end_seconds") or voice.AUTO_END_SECONDS), 0
+        timed = s["setup"].get(one_way.MODE)
+        if timed:  # silence doesn't end a one-way answer; the clock does
+            auto_end, limit_ms = 0, timed["answer_seconds"] * 1000
         try:
             rec = mic.start(s["id"], model=settings.get("stt_model") or voice.DEFAULT_MODEL,
                             device=settings.get("input_device") or "", vocab=vocab,
-                            auto_end_seconds=int(settings.get("auto_end_seconds") or voice.AUTO_END_SECONDS))
+                            auto_end_seconds=auto_end, limit_ms=limit_ms)
         except voice.VoiceError as e:
             raise HTTPException(503, str(e)) from e
         return {"recording": rec.snapshot()}

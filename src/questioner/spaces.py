@@ -34,6 +34,10 @@ MODES: dict[str, Mode] = {m.key: m for m in [
 - If the user asks you a clarifying question about a question, answer it the way a real interviewer would.
 - When you've asked your main questions, ask whether they have any questions for you, answer them briefly in character, thank them and close. Put [[END]] at the very end of that closing turn.""",
          "answers"),
+    # No live call: the app shows each question and records you against the clock (one_way.py).
+    Mode("one_way", "One-way interview",
+         "A recorded-style interview: each question on screen, time to prepare, then a timed spoken answer. "
+         "Nobody replies until the report.", "", "answers"),
     Mode("discussion", "Discussion", "A knowledgeable peer to talk things through with, who shares views and pushes back.",
          """You are having a conversation with the user as a knowledgeable peer.
 - Ask what they want to talk about if the setup doesn't make it clear; otherwise start with an opening thought or question on the focus areas.
@@ -98,7 +102,7 @@ BUILTIN: tuple[Builtin, ...] = (
         "Mock interviews for a specific role: behavioural, technical and motivation questions, with follow-ups.",
         "An experienced interviewer and hiring manager. You adapt to the role, seniority, company and interview "
         "stage the user describes, and you know what good answers look like for that role.",
-        ("interview", "quiz", "pitch", "think_aloud"),
+        ("interview", "one_way", "quiz", "pitch", "think_aloud"),
         (("Structure", "A clear shape: context, what they did, the result. STAR for behavioural questions."),
          ("Evidence", "Specific examples, numbers and their own contribution rather than the team's or generalities."),
          ("Relevance", "Answers the question asked and ties it to what this role needs."),

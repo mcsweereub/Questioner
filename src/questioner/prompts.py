@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from . import one_way
 from .spaces import DIFFICULTY, MODES, QUIZ_FEEDBACK
 
 APP_PREFIX = "[Questioner:"
@@ -198,6 +199,14 @@ class Report(BaseModel):
         "Merge with the existing memory; keep the useful parts. At most 250 words, plain sentences."))
 
 
+ONE_WAY_REPORT = """This was one-way (recorded) interview practice: each question was shown on screen with time to prepare, then answered against a clock with nobody listening. So:
+- Nobody could follow up. Where an answer left out the situation, what the user personally did or the result, say so and tell them to volunteer it.
+- Judge the time used against the limit: a very short answer usually wants more substance (never padding); one that ran out of time wants a tighter shape so it finishes. Judge length against this limit, not the rubric's.
+- Don't mark them down for anything this format rules out, such as asking questions back or building rapport.
+- A question shown with no words was left unanswered: mention it, and don't invent an answer for it.
+- Score content against the rubric only. Never present any score as what an employer's software or AI would give."""
+
+
 def report_system(space: dict[str, Any], mode_key: str, spelling: str) -> str:
     mode = MODES.get(mode_key) or MODES["discussion"]
     rubric = "\n".join(f"- {r['name']}: {r.get('description', '')}" for r in space.get("rubric") or [])
@@ -211,6 +220,7 @@ def report_system(space: dict[str, Any], mode_key: str, spelling: str) -> str:
         f"Who the session partner was: {space.get('persona') or ''}",
         "Score against this rubric (use these criterion names exactly):\n" + (rubric or "- Overall: how well they did."),
         kind,
+        *([ONE_WAY_REPORT] if mode_key == one_way.MODE else []),
         "Be specific and honest: quote their words as evidence, praise what was genuinely good, and make each "
         "improvement something they can act on next time. Don't pad. If the session was very short, say so and keep "
         "the report short.",
@@ -223,7 +233,10 @@ def report_system(space: dict[str, Any], mode_key: str, spelling: str) -> str:
 def report_user(space: dict[str, Any], session: dict[str, Any], turns: list[dict[str, Any]],
                 resources: list[dict[str, Any]], delivery: dict[str, Any]) -> str:
     setup = session.get("setup") or {}
-    parts = ["Session setup:\n- " + "\n- ".join(setup_lines(space, setup))]
+    lines = setup_lines(space, setup)
+    if session.get("mode") == one_way.MODE:
+        lines = [line for line in lines if not line.startswith("Difficulty:")]  # there was no interviewer
+    parts = ["Session setup:\n- " + "\n- ".join(lines)]
     memory = (space.get("memory") or "").strip()
     parts.append("Existing memory for this field:\n" + _fence("space_memory", memory[:MAX_MEMORY_CHARS] or "(none yet)"))
     res = resources_block(resources)
@@ -238,6 +251,12 @@ def report_user(space: dict[str, Any], session: dict[str, Any], turns: list[dict
                      "variant) came up, say in that item whether they used their prepared points and what they left out:\n"
                      + _fence("prepared_answers", "\n\n".join(f"Q: {p['question']}\n{p['bullets'].strip()[:1500]}"
                                                                 for p in prepared[:MAX_PREP])))
+    timed = one_way.timing(turns)
+    if timed:
+        parts.append("Time used on each question (start of the answer to the last word):\n" + "\n".join(
+            f"- [T{t['turn']}] {t['used_seconds']} s of {t['limit_seconds']} s"
+            + (" (ran out of time)" if t["ran_out"] else "") + ("" if t["answered"] else " (no answer)")
+            for t in timed))
     parts.append(transcript_block(turns))
     return "\n\n".join(parts)
 
@@ -271,7 +290,7 @@ class SpaceDraft(BaseModel):
 
 
 def draft_space_system(spelling: str) -> str:
-    modes = "\n".join(f"- {m.key}: {m.blurb}" for m in MODES.values())
+    modes = "\n".join(f"- {m.key}: {m.blurb}" for m in MODES.values() if m.key != one_way.MODE)  # Interview prep only
     return ("You set up practice spaces for a voice app where the user talks with an AI partner about a field to learn, "
             "practise or think. Given the user's description, define the space.\n\nModes available:\n" + modes +
             "\n\n" + spelling_rule(spelling))
@@ -373,6 +392,7 @@ def ask_user(session: dict[str, Any], turns: list[dict[str, Any]], delivery: dic
         parts.append(_fence("report", "\n".join(bits)))
     if delivery.get("answers"):
         per = "; ".join(f"T{a['turn']}: {a['words']} words" + (f", {a['seconds']} s" if a.get("seconds") else "")
+                        + (f", used {a['used_seconds']} of {a['limit_seconds']} s" if a.get("limit_seconds") else "")
                         + (f", {a['lead_seconds']} s before starting" if a.get("lead_seconds") is not None else "")
                         for a in delivery.get("per_answer") or [])
         parts.append("Measured delivery: " + delivery_sentence(delivery) + (f" Per answer: {per}." if per else ""))
