@@ -128,6 +128,7 @@ src/questioner/
   delivery.py    measured delivery: answer lengths, filler words, pace
   store.py       SQLite: spaces, resources, sessions, turns, segments (topics), Covr exports, settings
   voice.py       microphone (backend) + local Whisper: phrases while you talk, background re-check, recordings
+  turn.py        Smart Turn end-of-turn model, log only (scripts/turn_report.py reads the log)
   fixes.py       Claude's checked fixes for mis-heard words (never fillers, negations or long spans)
   covr.py        Covr's `covr --json` CLI: applications, one application, add practice facts
   informant.py   The Informant's `informant --json` CLI: saved companies, search, lookup; brief() for a resource
@@ -192,6 +193,33 @@ talk, so the text is ready the moment you finish. Afterwards a much bigger model
 far better with accents) listens to the whole answer again in the background and corrects the transcript
 (never over a word you fixed yourself), and the report waits for it. Models are downloaded once to
 `%LOCALAPPDATA%\Questioner\models`.
+
+**Testing a smarter end of turn (log only)**: waiting 15 s after you finish is slow, but a short timer would
+cut you off while you think. [Pipecat Smart Turn v3.2](https://github.com/pipecat-ai/smart-turn) (BSD-2)
+guesses from the sound whether you've finished. For now it **changes nothing**: your turn ends exactly as
+before, and each pause of half a second or more adds one line to `.questioner_data/turn_shadow.jsonl` with the
+model's probability (`p`), how long it took (`infer_ms`), how long the pause lasted (`pause_ms`) and whether you
+carried on (`resumed`). No audio and no words. The model (32 MB, pinned and hash-checked) is downloaded on the
+first pause and runs on one CPU core, on its own thread. One-way interviews aren't logged.
+
+**Reading the results**, after about 20 spoken answers (answer as you normally would; letting the silence end
+some of them, rather than always pressing Space, shows more of what would be saved):
+
+```powershell
+uv run python scripts/turn_report.py                                   # a table of waits and thresholds
+uv run python scripts/turn_report.py --wait 3 4 5 --threshold 0.5 0.8  # or your own
+```
+
+Each row tries the rule "after *wait* seconds of silence, end the turn if `p` is at least *threshold*,
+otherwise wait 15 s as now".
+- **false cuts** / **answers cut early**: times it would have ended your turn although you then carried on.
+  This is the number that matters: only switch the rule on if it is zero, or very close, at the wait you want.
+- **real ends shortened**: how many of your actual finishes the model recognised.
+- **saved per real end**: average seconds you'd have waited less. Pressing Space early hides some of this.
+
+Start with the row for 4 s and 0.5, then pick the shortest wait with no false cuts. If the log stays empty or
+the script reports an error, the model couldn't download or run; restart Questioner to try again. Twenty
+answers is a small sample, so zero false cuts doesn't mean it can never happen.
 
 **Getting your words right**: Settings → **My words** lists names and terms you use (your employer, the
 tools you work with); speech recognition is told to expect them. Before the report, Claude fixes words that
