@@ -10,6 +10,9 @@ transcribed provisionally: if you then press Space (or the pause becomes a phras
 haven't spoken since, that result is used as is, so there's usually nothing left to do when you finish. Measured on the user's laptop (i5-1335U, int8): small.en takes ~2 s per
 phrase (any length up to 30 s), base.en ~0.8 s.
 
+A Smart Turn model also watches the pauses (turn.py), in shadow mode: it only writes a log, and doesn't
+change when your answer ends.
+
 Pieces, each testable on its own:
 - `Segmenter`: pure logic over 16 kHz float samples: levels, speech/silence, phrases, auto-end.
 - `Transcriber`: loads the Whisper model lazily (downloaded once to models_dir()) and transcribes.
@@ -32,12 +35,15 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .turn import PauseWatch, ShadowLog
 
 SAMPLE_RATE = 16_000
 FRAME = 480  # 30 ms
@@ -48,6 +54,7 @@ PRE_ROLL_MS = 300  # audio kept before speech starts
 MAX_PHRASE_MS = 20_000
 MIN_SPEECH_MS = 240  # shorter bursts are clicks, not words
 AUTO_END_SECONDS = 15
+TAIL_FRAMES = 8_000 // FRAME_MS + 1  # the end of the answer, for the end-of-turn model (8 s)
 MODELS = [("base.en", "Fast (base.en, ~145 MB)"), ("small.en", "Accurate (small.en, ~480 MB, ~2 s slower)"),
           ("tiny.en", "Fastest (tiny.en, ~75 MB)")]
 # The re-check runs after each answer (and while Claude talks), so it can afford a much bigger model.
@@ -92,13 +99,19 @@ class Segmenter:
     Speech = a frame's RMS above max(3 x noise floor, MIN_RMS); the floor adapts to steady background
     noise. Speech starts after 2 loud frames in a row and ends after PAUSE_MS of quiet. Very long
     phrases are cut at their quietest recent frame, so Whisper never gets more than its 30 s window.
+
+    `watch` (turn.PauseWatch) is told about pauses, with the last 8 s heard, and about speech. It only
+    observes: nothing it does or raises changes the segmentation.
     """
 
     MIN_RMS = 0.006  # about -44 dBFS
 
     def __init__(self, on_phrase: Callable[[Phrase], bool | None], *, pause_ms: int = PAUSE_MS,
-                 max_phrase_ms: int = MAX_PHRASE_MS, provisional_ms: int = PROVISIONAL_MS):
+                 max_phrase_ms: int = MAX_PHRASE_MS, provisional_ms: int = PROVISIONAL_MS,
+                 watch: PauseWatch | None = None):
         self.on_phrase = on_phrase
+        self.watch = watch
+        self.tail: deque[np.ndarray] = deque(maxlen=TAIL_FRAMES)  # every frame, speech or not
         self.prov_frames = provisional_ms // FRAME_MS
         self.prov_start: int | None = None  # phrase start (frame) of the latest snapshot
         self.loud_since_prov = False
@@ -139,6 +152,8 @@ class Segmenter:
 
     def _frame(self, f: np.ndarray) -> None:
         self.n += 1
+        if self.watch is not None:
+            self.tail.append(f)
         rms = float(np.sqrt(np.mean(f * f)) + 1e-9)
         if self.floor is None:
             self.floor = min(rms, 0.02)
@@ -169,6 +184,8 @@ class Segmenter:
         if loud:
             self._spoke(1)
             self.loud_since_prov = True
+        if self.run_quiet == self.prov_frames and self.watch is not None:
+            self._watch_pause()
         if self.run_quiet == self.prov_frames and self.run_quiet < self.pause_frames:
             self._snapshot()
         if self.run_quiet >= self.pause_frames:
@@ -189,12 +206,26 @@ class Segmenter:
         if taken is not False:  # a skipped snapshot must not vouch for the phrase later
             self.prov_start, self.loud_since_prov = self.phrase_start, False
 
+    def _watch_pause(self) -> None:
+        if self.speech_ms < MIN_SPEECH_MS:
+            return
+        try:  # like a snapshot, keep ~180 ms of the pause
+            audio = np.concatenate(list(self.tail)[:len(self.tail) - max(0, self.run_quiet - 6)])
+            self.watch.pause(audio, self.last_speech_ms)
+        except Exception:  # noqa: BLE001 - log only: never breaks the recording
+            self.watch = None
+
     def _spoke(self, frames: int) -> None:
         now = self.elapsed_ms
         if self.first_speech_ms is None:
             self.first_speech_ms = now - frames * FRAME_MS
         self.last_speech_ms = now
         self.speech_ms += frames * FRAME_MS
+        if self.watch is not None:
+            try:
+                self.watch.speech(now - frames * FRAME_MS, frames)
+            except Exception:  # noqa: BLE001
+                self.watch = None
 
     def _emit(self, upto: int, *, keep_rest: bool = False) -> None:
         upto = max(1, min(upto, len(self.frames)))
@@ -217,6 +248,12 @@ class Segmenter:
             end = len(self.frames) - max(0, self.run_quiet - 6)
             self._emit(end)
         self.in_speech = False
+        if self.watch is not None:
+            try:
+                self.watch.ended(self.elapsed_ms)
+            except Exception:  # noqa: BLE001
+                pass
+            self.watch = None
 
 
 # -- recognition ------------------------------------------------------------------------------
@@ -333,6 +370,7 @@ class Recording:
     vocab: str = ""
     auto_end_seconds: int = AUTO_END_SECONDS  # 0 = silence never ends the answer
     limit_ms: int = 0  # nothing after this is recorded (one-way mode); 0 = no limit
+    shadow: ShadowLog | None = None  # end-of-turn model, log only (turn.py)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     phrases: list[PhraseText] = field(default_factory=list)
     stopped: bool = False
@@ -342,7 +380,9 @@ class Recording:
         self.busy = False
         self.audio: list[np.ndarray] = []  # every final phrase, kept (in memory only) for the re-check
         self.reused = 0  # phrases whose provisional transcript was kept (for tests and tuning)
-        self.segmenter = Segmenter(self._phrase)
+        # Where silence never ends the answer (one-way mode), there's no end of turn to judge.
+        watch = self.shadow.watch(self.id) if self.shadow and self.auto_end_seconds > 0 else None
+        self.segmenter = Segmenter(self._phrase, watch=watch)
         self.room = self.limit_ms * SAMPLE_RATE // 1000 if self.limit_ms else None  # samples still allowed
         self.work: queue.Queue[tuple[PhraseText, np.ndarray] | None] = queue.Queue()
         self.lock = threading.Lock()
@@ -711,7 +751,9 @@ class VoiceError(Exception):
 class Voice:
     """One recording at a time. `mic_factory(device, on_audio)` makes the input stream (tests pass a fake)."""
 
-    def __init__(self, *, transcriber: Transcriber | None = None, mic_factory=None, polisher: Polisher | None = None):
+    def __init__(self, *, transcriber: Transcriber | None = None, mic_factory=None, polisher: Polisher | None = None,
+                 shadow: ShadowLog | None = None):
+        self.shadow = shadow
         self.transcriber = transcriber or Transcriber()
         self.polisher = polisher or Polisher()
         self.mic_factory = mic_factory or (lambda device, on_audio: MicStream(device, on_audio))
@@ -749,7 +791,7 @@ class Voice:
             self.transcriber.set_model(model)
             self.transcriber.load_in_background()
             rec = Recording(session_id, self.transcriber, vocab=vocab, auto_end_seconds=auto_end_seconds,
-                            limit_ms=limit_ms)
+                            limit_ms=limit_ms, shadow=self.shadow)
             try:
                 self.mic = self.mic_factory(find_device(device), rec.feed)
                 self.mic.start()

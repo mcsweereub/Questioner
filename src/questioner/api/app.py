@@ -47,6 +47,7 @@ from ..jobs import Job, JobError, Jobs, QueueFull
 from ..live import Busy, Live
 from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
 from ..store import Store, now
+from ..turn import LOG_NAME, ShadowLog
 
 MODEL = r"^([A-Za-z0-9._:\[\]-]{1,100})?$"
 PIPER_VOICE = r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$"
@@ -360,7 +361,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     complete_fn = complete or claude.complete
     job_runner = jobs or Jobs()
     calls = live or Live(store)
-    mic = speech or voice.Voice()
+    mic = speech or voice.Voice(shadow=ShadowLog(paths.data_dir() / LOG_NAME))
     engines: dict[str, tts.Engine] = {"phonon": phonon or tts.Phonon(), "piper": piper or tts.Piper()}
     open_fn = opener or default_opener
     audio_store = audio or voice.AudioStore(paths.data_dir() / "audio")
