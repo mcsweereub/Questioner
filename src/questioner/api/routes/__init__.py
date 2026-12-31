@@ -15,6 +15,7 @@ from . import (
     transcripts,
     tts,
     turns,
+    voice,
 )
 
-__all__ = ["accuracy", "covr", "informant", "interviews", "notes", "progress", "resources", "sessions", "settings", "spaces", "status", "transcripts", "tts", "turns"]
+__all__ = ["accuracy", "covr", "informant", "interviews", "notes", "progress", "resources", "sessions", "settings", "spaces", "status", "transcripts", "tts", "turns", "voice"]
