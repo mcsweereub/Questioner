@@ -5,11 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
@@ -36,7 +35,6 @@ from .deps import (
     session_vocab,
 )
 
-ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
 Short = Field(max_length=200)
 
 
@@ -46,18 +44,6 @@ class VoiceStartIn(Strict):
 
 class VoiceIdIn(Strict):
     id: str = Field(pattern=r"^[a-f0-9]{12}$")
-
-
-class SpeakIn(Strict):
-    engine: Literal["piper", "phonon"] = "piper"
-    text: str = Field(min_length=1, max_length=2000)
-    voice: str = Field(pattern=ANY_VOICE)
-    rate: float = Field(default=1.0, ge=0.7, le=1.4)
-
-
-class VoiceIdOnly(Strict):
-    engine: Literal["piper", "phonon"] = "piper"
-    voice: str = Field(pattern=ANY_VOICE)
 
 
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
@@ -109,49 +95,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.covr.answers_router)
     app.include_router(routes.transcripts.router)
     app.include_router(routes.notes.router)
-    # -- Claude's voice: Phonon / Piper (local neural voices, tts.py) --------------------------------
-    def engine_for(name: str) -> tts.Engine:
-        e = svc.engines[name]
-        ok, why = e.available()
-        if not ok:
-            raise HTTPException(503, why)
-        return e
-
-    @app.get("/api/tts")
-    def tts_info() -> dict[str, Any]:
-        return {"engines": [e.info() for e in svc.engines.values()]}
-
-    @app.post("/api/tts/prepare")
-    def tts_prepare(body: VoiceIdOnly) -> dict[str, Any]:
-        e = engine_for(body.engine)
-        try:
-            e.prepare(body.voice)
-        except tts.TtsError as err:
-            raise HTTPException(422, str(err)) from err
-        return {"status": e.status(body.voice)}
-
-    @app.post("/api/tts/speak")
-    def tts_speak(body: SpeakIn) -> Response:
-        """One sentence (or a sample) as a whole WAV."""
-        e = engine_for(body.engine)
-        try:
-            audio = e.synth(body.voice, body.text, body.rate)
-        except tts.TtsError as err:
-            raise HTTPException(422, str(err)) from err
-        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
-
-    @app.post("/api/tts/stream")
-    def tts_stream(body: SpeakIn) -> StreamingResponse:
-        """One sentence as raw 16-bit mono PCM, sent as it's made (X-Sample-Rate says the rate): the UI
-        plays each piece with the Web Audio API as it arrives, so speech starts in a few milliseconds."""
-        e = engine_for(body.engine)
-        try:
-            pcm = e.live(body.voice, body.text, body.rate)
-        except tts.TtsError as err:
-            raise HTTPException(422, str(err)) from err
-        return StreamingResponse(pcm, media_type="application/octet-stream",
-                                 headers={"Cache-Control": "no-store", "X-Sample-Rate": str(e.sample_rate)})
-
+    app.include_router(routes.tts.router)
     # -- voice: microphone + local speech recognition --------------------------------------------
     @app.get("/api/voice")
     def voice_info() -> dict[str, Any]:
