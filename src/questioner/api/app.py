@@ -20,7 +20,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .. import (
-    APP_ID,
     actions,
     claude,
     covr,
@@ -45,6 +44,7 @@ from ..live import Busy, Live
 from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
 from ..store import Store, now
 from ..turn import LOG_NAME, ShadowLog
+from . import routes
 from .deps import (
     MODEL,
     ModeKey,
@@ -401,31 +401,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
                 "questions": svc.store.questions(s["id"]),
                 "space": svc.store.space(s["space_id"]) if s.get("space_id") else None}
 
-    @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {"status": "ok", "app": APP_ID, "version": version("questioner")}
-
-    # -- status & settings ---------------------------------------------------------------------
-    @app.get("/api/status")
-    def status() -> dict[str, Any]:
-        """Cheap: the UI polls it to notice changes made by background jobs."""
-        s = svc.store.settings()
-        counts = svc.store.one("SELECT (SELECT COUNT(*) FROM spaces WHERE archived = 0) AS spaces,"
-                           " (SELECT COUNT(*) FROM sessions) AS sessions,"
-                           " (SELECT COUNT(*) FROM sessions WHERE status = 'live') AS live") or {}
-        return {"app": APP_ID, "version": version("questioner"), "revision": svc.store.revision(), "counts": counts,
-                "jobs": svc.jobs.active(), "settings": s,
-                "turn_model": claude.choose_turn_model(s.get("turn_model")),
-                "report_model": claude.choose_model(s.get("report_model")), "hub_model": claude.hub_model(),
-                "open_session": svc.store.meta("open_session") or None}
-
-    @app.post("/api/open-session/done")
-    def open_session_done() -> dict[str, Any]:
-        """The UI opened the session the CLI asked for (`questioner prepare`): clear the request."""
-        if svc.store.meta("open_session"):
-            svc.store.set_meta("open_session", 0)
-        return {"ok": True}
-
+    app.include_router(routes.status.router)
     @app.get("/api/progress")
     def get_progress(space_id: int | None = None) -> dict[str, Any]:
         if space_id is not None:
