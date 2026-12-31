@@ -1,4 +1,7 @@
-"""Questioner's local API (hub backend contract v1: loopback only, /health open, token on the rest)."""
+"""Questioner's local API (hub backend contract v1: loopback only, /health open, token on the rest).
+
+Only wiring: the services, which route files are plugged in, and the guards around them. A feature's
+request models and routes are in routes/<feature>.py; what they share is in deps.py."""
 
 from __future__ import annotations
 
@@ -9,15 +12,8 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
 
-from .. import (
-    claude,
-    covr,
-    informant,
-    tts,
-    voice,
-)
+from .. import claude, covr, informant, tts, voice
 from .. import settings as paths
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Jobs
@@ -25,12 +21,7 @@ from ..live import Live
 from ..store import Store
 from ..turn import LOG_NAME, ShadowLog
 from . import routes
-from .deps import (
-    Services,
-    purge_audio,
-)
-
-Short = Field(max_length=200)
+from .deps import Services, purge_audio
 
 
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
@@ -67,6 +58,8 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.state.services = svc
     purge_audio(svc)
 
+    # Order matters where paths overlap, and tests/test_routes.py records it. A file with two routers has
+    # other features' routes between its two halves.
     app.include_router(routes.status.router)
     app.include_router(routes.progress.router)
     app.include_router(routes.settings.router)
