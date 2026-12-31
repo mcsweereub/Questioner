@@ -40,7 +40,7 @@ from ..delivery import delivery as measure_delivery
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs
 from ..live import Busy, Live
-from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
+from ..spaces import BUILTIN_BY_KEY, MODES
 from ..store import Store, now
 from ..turn import LOG_NAME, ShadowLog
 from . import routes
@@ -62,36 +62,8 @@ from .deps import (
     submit,
 )
 
-PIPER_VOICE = r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$"
-PHONON_VOICE = r"^[A-Za-z][A-Za-z-]{0,40}$"
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
 Short = Field(max_length=200)
-
-
-class SettingsIn(Strict):
-    turn_model: str | None = Field(default=None, pattern=MODEL)
-    report_model: str | None = Field(default=None, pattern=MODEL)
-    spelling: Literal["british", "american"] | None = None
-    speak_replies: bool | None = None
-    voice: str | None = Field(default=None, max_length=200)
-    speech_rate: float | None = Field(default=None, ge=0.7, le=1.4)
-    name: str | None = Field(default=None, max_length=80)
-    voice_input: bool | None = None
-    hands_free: bool | None = None
-    stt_model: Literal["small.en", "base.en", "tiny.en"] | None = None
-    polish: bool | None = None
-    recheck_model: Literal["large-v3-turbo", "medium.en", "small.en"] | None = None
-    keep_audio: bool | None = None
-    my_words: str | None = Field(default=None, max_length=3000)
-    fix_transcript: bool | None = None
-    input_device: str | None = Field(default=None, max_length=200)
-    auto_end_seconds: int | None = Field(default=None, ge=5, le=60)
-    covr_dir: str | None = Field(default=None, max_length=400)
-    transcript_dir: str | None = Field(default=None, max_length=400)
-    informant_dir: str | None = Field(default=None, max_length=400)
-    tts_engine: Literal["browser", "piper", "phonon"] | None = None
-    piper_voice: str | None = Field(default=None, pattern=PIPER_VOICE)
-    phonon_voice: str | None = Field(default=None, pattern=PHONON_VOICE)
 
 
 class RubricIn(Strict):
@@ -402,27 +374,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     app.include_router(routes.status.router)
     app.include_router(routes.progress.router)
-    @app.get("/api/system")
-    def system() -> dict[str, Any]:
-        return {"claude_cli": claude.find_cli(), "models": [{"id": m, "label": label} for m, label in claude.MODELS],
-                "data_dir": str(paths.data_dir()), "default_turn_model": claude.DEFAULT_TURN_MODEL,
-                "default_report_model": claude.DEFAULT_MODEL}
-
-    @app.get("/api/settings")
-    def get_settings() -> dict[str, Any]:
-        return {"settings": svc.store.settings()}
-
-    @app.put("/api/settings")
-    def put_settings(body: SettingsIn) -> dict[str, Any]:
-        return {"settings": svc.store.save_settings(body.model_dump(exclude_none=True))}
-
-    @app.get("/api/catalogue")
-    def catalogue() -> dict[str, Any]:
-        """The modes and options the setup screen offers."""
-        return {"modes": [{"key": m.key, "name": m.name, "blurb": m.blurb, "report": m.report, "counts": m.counts}
-                          for m in MODES.values()],
-                "difficulty": list(DIFFICULTY), "feedback": list(QUIZ_FEEDBACK)}
-
+    app.include_router(routes.settings.router)
     # -- spaces --------------------------------------------------------------------------------
     @app.get("/api/spaces")
     def list_spaces() -> dict[str, Any]:
