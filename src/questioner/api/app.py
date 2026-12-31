@@ -29,7 +29,6 @@ from .. import (
     interviews,
     notes,
     one_way,
-    progress,
     prompts,
     report,
     transcripts,
@@ -402,12 +401,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
                 "space": svc.store.space(s["space_id"]) if s.get("space_id") else None}
 
     app.include_router(routes.status.router)
-    @app.get("/api/progress")
-    def get_progress(space_id: int | None = None) -> dict[str, Any]:
-        if space_id is not None:
-            space_or_404(svc, space_id)
-        return progress.progress(svc.store, space_id)
-
+    app.include_router(routes.progress.router)
     @app.get("/api/system")
     def system() -> dict[str, Any]:
         return {"claude_cli": claude.find_cli(), "models": [{"id": m, "label": label} for m, label in claude.MODELS],
