@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
@@ -36,7 +34,7 @@ from .. import settings as paths
 from ..delivery import delivery as measure_delivery
 from ..hubcontract import HubGuard, SecurityHeaders
 from ..jobs import Job, JobError, Jobs
-from ..live import Busy, Live
+from ..live import Live
 from ..spaces import MODES
 from ..store import Store, now
 from ..turn import LOG_NAME, ShadowLog
@@ -46,7 +44,6 @@ from .deps import (
     Strict,
     covr_call,
     heard_done,
-    keep_answer,
     purge_audio,
     role_or_404,
     session_or_404,
@@ -57,26 +54,6 @@ from .deps import (
 
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
 Short = Field(max_length=200)
-
-
-class TurnIn(Strict):
-    kind: Literal["speech", "start", "hint", "skip", "wrap", "retry"] = "speech"
-    text: str = Field(default="", max_length=20_000)
-    spoken: bool = False
-    audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
-    lead_ms: int | None = Field(default=None, ge=0, le=3_600_000)
-    recording_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")  # spoken: re-check it afterwards
-
-
-class AnswerIn(Strict):
-    """One-way mode: your answer to question number `question` (from 0; empty text = no answer)."""
-    question: int = Field(ge=0, le=60)
-    text: str = Field(default="", max_length=20_000)
-    spoken: bool = False
-    audio_ms: int | None = Field(default=None, ge=0, le=3_600_000)
-    lead_ms: int | None = Field(default=None, ge=0, le=3_600_000)
-    used_ms: int | None = Field(default=None, ge=0, le=3_600_000)  # typed answers only
-    recording_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")
 
 
 class VoiceStartIn(Strict):
@@ -223,45 +200,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.resources.router)
     app.include_router(routes.sessions.router)
     app.include_router(routes.interviews.router)
-    @app.post("/api/sessions/{session_id}/turn")
-    def turn(session_id: int, body: TurnIn) -> StreamingResponse:
-        """One turn, streamed as NDJSON events (see live.py)."""
-        s = session_or_404(svc, session_id)
-        if s["status"] != "live":
-            raise HTTPException(409, "This session has ended.")
-        if s["mode"] == one_way.MODE:
-            raise HTTPException(409, "One-way practice has no live call.")
-        if body.kind == "speech" and not body.text.strip():
-            raise HTTPException(422, "Say or type something first.")
-        try:
-            events = svc.live.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms,
-                                lead_ms=body.lead_ms)
-        except Busy as e:
-            raise HTTPException(409, str(e)) from e
-
-        def lines() -> Iterator[bytes]:
-            for ev in events:
-                if ev["type"] == "user" and body.recording_id:
-                    keep_answer(svc, body.recording_id, session_id, ev["turn"]["id"])
-                yield (json.dumps(ev) + "\n").encode()
-
-        return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
-
-    @app.post("/api/sessions/{session_id}/answer")
-    def answer(session_id: int, body: AnswerIn) -> dict[str, Any]:
-        """One-way practice: store a question and your answer. Claude isn't called."""
-        s = session_or_404(svc, session_id)
-        if s["status"] != "live":
-            raise HTTPException(409, "This session has ended.")
-        try:
-            turns = one_way.record_answer(svc.store, s, body.question, text=body.text, spoken=body.spoken,
-                                          audio_ms=body.audio_ms, lead_ms=body.lead_ms, used_ms=body.used_ms)
-        except one_way.OneWayError as e:
-            raise HTTPException(409, str(e)) from e
-        if body.recording_id:
-            keep_answer(svc, body.recording_id, session_id, turns[1]["id"])
-        return {"turns": turns}
-
+    app.include_router(routes.turns.router)
     # -- the transcript's accuracy: fixes, re-checks from recordings, playback ---------------------
     @app.post("/api/sessions/{session_id}/transcript/fix")
     def transcript_fix(session_id: int) -> dict[str, Any]:
