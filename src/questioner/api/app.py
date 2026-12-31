@@ -60,27 +60,10 @@ from .deps import (
     space_or_404,
     submit,
 )
+from .routes.resources import FileIn, ResourceIn, ResourceKind
 
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
 Short = Field(max_length=200)
-
-
-ResourceKind = Literal["", "cv"]
-
-
-class ResourceIn(Strict):
-    title: str = Field(default="", max_length=200)
-    text: str = Field(min_length=1, max_length=200_000)
-    use_by_default: bool = True
-    kind: ResourceKind = ""  # "cv": this interview's CV (replaces the one it had)
-
-
-class ResourcePatch(Strict):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
-    text: str | None = Field(default=None, min_length=1, max_length=200_000)
-    use_by_default: bool | None = None
-    general: bool | None = None  # generally useful: found first in the library
-    kind: ResourceKind | None = None
 
 
 class RoleIn(Strict):
@@ -124,14 +107,6 @@ class PrepPatch(Strict):
 
 class FileSessionIn(Strict):
     role_id: int | None = None  # None = not filed under an interview
-
-
-class FileIn(Strict):
-    filename: str = Field(min_length=1, max_length=200)
-    data_base64: str = Field(min_length=1, max_length=21_000_000)
-    title: str = Field(default="", max_length=200)
-    use_by_default: bool = True
-    kind: ResourceKind = ""
 
 
 class SessionIn(Strict):
@@ -336,38 +311,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.progress.router)
     app.include_router(routes.settings.router)
     app.include_router(routes.spaces.router)
-    # -- resources -----------------------------------------------------------------------------
-    @app.post("/api/spaces/{space_id}/resources")
-    def add_resource(space_id: int, body: ResourceIn) -> dict[str, Any]:
-        space_or_404(svc, space_id)
-        title = body.title.strip() or body.text.strip().splitlines()[0][:60]
-        return {"resource": svc.store.add_resource(space_id, title, body.text.strip(), use_by_default=body.use_by_default)}
-
-    @app.post("/api/spaces/{space_id}/resources/upload")
-    def upload_resource(space_id: int, body: FileIn) -> dict[str, Any]:
-        space_or_404(svc, space_id)
-        try:
-            text = extract.text_from_file(body.filename, decode_upload(body.data_base64))
-        except extract.ExtractError as e:
-            raise HTTPException(422, str(e)) from e
-        title = body.title.strip() or Path(body.filename).stem
-        return {"resource": svc.store.add_resource(space_id, title, text, filename=body.filename,
-                                               use_by_default=body.use_by_default)}
-
-    @app.put("/api/resources/{res_id}")
-    def put_resource(res_id: int, body: ResourcePatch) -> dict[str, Any]:
-        res = resource_or_404(svc, res_id)
-        v = body.model_dump(exclude_none=True)
-        if v.get("kind") == "cv" and res.get("role_id"):
-            interviews.set_cv(svc.store, res["role_id"], resource_id=res_id)  # an interview has one CV
-        return {"resource": svc.store.update_resource(res_id, v)}
-
-    @app.delete("/api/resources/{res_id}")
-    def delete_resource(res_id: int) -> dict[str, Any]:
-        resource_or_404(svc, res_id)
-        svc.store.delete_resource(res_id)
-        return {"ok": True}
-
+    app.include_router(routes.resources.router)
     # -- sessions ------------------------------------------------------------------------------
     @app.get("/api/sessions")
     def list_sessions(space_id: int | None = None) -> dict[str, Any]:
