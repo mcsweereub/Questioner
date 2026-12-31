@@ -18,7 +18,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .. import (
-    actions,
     claude,
     covr,
     informant,
@@ -43,7 +42,6 @@ from .deps import (
     purge_audio,
     session_or_404,
     session_vocab,
-    space_or_404,
     submit,
 )
 
@@ -57,16 +55,6 @@ class VoiceStartIn(Strict):
 
 class VoiceIdIn(Strict):
     id: str = Field(pattern=r"^[a-f0-9]{12}$")
-
-
-class CompanyIn(Strict):
-    space_id: int
-    company_number: str = Field(pattern=informant.COMPANY_NUMBER_RX)
-    role_id: int | None = None  # add the research to this interview's resources
-
-
-class LookupIn(CompanyIn):
-    website: str = Field(default="", max_length=300, pattern=r"^(https?://\S+)?$")
 
 
 class NoteItem(Strict):
@@ -177,68 +165,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.accuracy.router)
     app.include_router(routes.sessions.lifecycle_router)
     app.include_router(routes.covr.router)
-    # -- The Informant: company research as a resource ----------------------------------------------
-    def informant_call(fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except informant.InformantError as e:
-            raise HTTPException(502, str(e)) from e
-
-    @app.get("/api/informant")
-    def informant_status() -> dict[str, Any]:
-        return svc.informant.status()
-
-    @app.get("/api/informant/saved")
-    def informant_saved(fresh: bool = False) -> dict[str, Any]:
-        """Companies The Informant has already researched (its index, newest first)."""
-        data = informant_call(svc.informant.saved, fresh=fresh)
-        rows = [{k: c.get(k) for k in ("company_number", "name", "status", "website", "description", "sectors",
-                                        "generated_at")} | {"title": (c.get("wikipedia") or {}).get("title")
-                                                            if isinstance(c.get("wikipedia"), dict) else None}
-                for c in data["companies"] if isinstance(c, dict) and c.get("company_number")]
-        rows.sort(key=lambda c: str(c.get("generated_at") or ""), reverse=True)
-        return {"companies": rows}
-
-    @app.get("/api/informant/search")
-    def informant_search(q: str) -> dict[str, Any]:
-        """Companies House matches for a name (to research one that isn't saved yet)."""
-        q = q.strip()
-        if not 2 <= len(q) <= 120:
-            raise HTTPException(422, "Type 2 to 120 characters.")
-        return {"results": informant_call(svc.informant.search, q)}
-
-    @app.post("/api/informant/use")
-    def informant_use(body: CompanyIn) -> dict[str, Any]:
-        """A saved profile becomes a resource of the space (updated in place if added before)."""
-        space = space_or_404(svc, body.space_id)
-        profile = informant_call(svc.informant.profile, body.company_number)
-        if not profile:
-            raise HTTPException(404, "The Informant has no saved profile for that company.")
-        return actions.add_company_research(svc.store, space, profile, body.role_id)
-
-    @app.post("/api/informant/lookup")
-    def informant_lookup(body: LookupIn) -> dict[str, Any]:
-        """Research a company now (a few minutes), then add it as a resource. One at a time."""
-        space = space_or_404(svc, body.space_id)
-        ok, why = informant.check(svc.informant.get_dir())
-        if not ok:
-            raise HTTPException(409, why)
-        if any(j["kind"] == "company" for j in svc.jobs.active()):
-            raise HTTPException(409, "A company is already being researched; wait for it to finish.")
-
-        def work(job: Job) -> dict[str, Any]:
-            job.note("Starting The Informant (it can take a minute to load)…")
-            try:
-                result = svc.informant.lookup(body.company_number, website=body.website, progress=job.note, cancel=job.cancel)
-            except informant.InformantError as e:
-                raise JobError(str(e)) from e
-            profile = result.get("profile")
-            if not isinstance(profile, dict):
-                raise JobError("The Informant returned no profile.")
-            return actions.add_company_research(svc.store, space, profile, body.role_id)
-
-        return submit(svc, "company", f"Researching company {body.company_number}", work, lane="lookup")
-
+    app.include_router(routes.informant.router)
     app.include_router(routes.covr.answers_router)
     # -- transcripts: search, save as a file, ask about a session ------------------------------------
     @app.get("/api/transcripts")
