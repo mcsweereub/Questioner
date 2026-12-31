@@ -1,0 +1,100 @@
+"""Every route, in order. Order matters where paths overlap (/api/spaces/draft before /api/spaces/{space_id}).
+Adding or removing a route means editing this list on purpose."""
+
+from fastapi.routing import iter_route_contexts
+
+from questioner.api.app import create_app
+
+from .conftest import TOKEN
+
+ROUTES = [
+    "GET /health",
+    "GET /api/status",
+    "POST /api/open-session/done",
+    "GET /api/progress",
+    "GET /api/system",
+    "GET /api/settings",
+    "PUT /api/settings",
+    "GET /api/catalogue",
+    "GET /api/spaces",
+    "POST /api/spaces",
+    "POST /api/spaces/draft",
+    "GET /api/spaces/{space_id}",
+    "PUT /api/spaces/{space_id}",
+    "POST /api/spaces/{space_id}/reset",
+    "POST /api/spaces/{space_id}/copy",
+    "DELETE /api/spaces/{space_id}",
+    "POST /api/spaces/{space_id}/resources",
+    "POST /api/spaces/{space_id}/resources/upload",
+    "PUT /api/resources/{res_id}",
+    "DELETE /api/resources/{res_id}",
+    "GET /api/sessions",
+    "POST /api/sessions",
+    "GET /api/sessions/{session_id}",
+    "PUT /api/sessions/{session_id}",
+    "POST /api/sessions/{session_id}/file",
+    "GET /api/interviews",
+    "POST /api/roles",
+    "GET /api/roles/{role_id}",
+    "PUT /api/roles/{role_id}",
+    "DELETE /api/roles/{role_id}",
+    "PUT /api/companies/{company_id}",
+    "POST /api/roles/{role_id}/resources",
+    "POST /api/roles/{role_id}/resources/upload",
+    "POST /api/roles/{role_id}/resources/copy",
+    "GET /api/library",
+    "POST /api/roles/{role_id}/questions/generate",
+    "POST /api/roles/{role_id}/questions",
+    "PUT /api/prep/{qid}",
+    "DELETE /api/prep/{qid}",
+    "POST /api/roles/{role_id}/notes",
+    "POST /api/sessions/{session_id}/turn",
+    "POST /api/sessions/{session_id}/answer",
+    "POST /api/sessions/{session_id}/transcript/fix",
+    "DELETE /api/turns/{turn_id}/fixes/{n}",
+    "POST /api/sessions/{session_id}/transcript/recheck",
+    "GET /api/turns/{turn_id}/audio",
+    "PUT /api/turns/{turn_id}",
+    "POST /api/sessions/{session_id}/end",
+    "POST /api/sessions/{session_id}/report",
+    "POST /api/sessions/{session_id}/reopen",
+    "DELETE /api/sessions/{session_id}",
+    "GET /api/covr",
+    "GET /api/covr/applications",
+    "POST /api/covr/import",
+    "GET /api/informant",
+    "GET /api/informant/saved",
+    "GET /api/informant/search",
+    "POST /api/informant/use",
+    "POST /api/informant/lookup",
+    "POST /api/sessions/{session_id}/covr/draft",
+    "POST /api/sessions/{session_id}/covr/send",
+    "GET /api/transcripts",
+    "POST /api/sessions/{session_id}/transcript/save",
+    "POST /api/open",
+    "POST /api/sessions/{session_id}/ask",
+    "DELETE /api/questions/{question_id}",
+    "GET /api/notes",
+    "POST /api/sessions/{session_id}/notes",
+    "GET /api/tts",
+    "POST /api/tts/prepare",
+    "POST /api/tts/speak",
+    "POST /api/tts/stream",
+    "GET /api/voice",
+    "POST /api/voice/prepare",
+    "POST /api/voice/start",
+    "GET /api/voice/state",
+    "POST /api/voice/stop",
+    "POST /api/voice/cancel",
+    "GET /api/jobs/{job_id}",
+    "POST /api/jobs/{job_id}/cancel",
+    "MOUNT /",
+]
+
+
+def test_route_list_is_unchanged(store, tmp_path):
+    (tmp_path / "index.html").write_text("x")  # so the UI mount is there too
+    app = create_app(store, token=TOKEN, static_dir=tmp_path).app.app  # inside SecurityHeaders and HubGuard
+    found = [f"{','.join(sorted(getattr(r, 'methods', None) or [])) or 'MOUNT'} {r.path or '/'}"
+             for r in iter_route_contexts(app.routes)]
+    assert found == ROUTES
