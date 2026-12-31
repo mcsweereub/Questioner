@@ -5,9 +5,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -85,18 +84,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.notes.router)
     app.include_router(routes.tts.router)
     app.include_router(routes.voice.router)
-    # -- jobs ----------------------------------------------------------------------------------
-    @app.get("/api/jobs/{job_id}")
-    def get_job(job_id: str) -> dict[str, Any]:
-        j = svc.jobs.get(job_id)
-        if not j:
-            raise HTTPException(404, "No such job (Questioner may have restarted).")
-        return {"job": j}
-
-    @app.post("/api/jobs/{job_id}/cancel")
-    def cancel_job(job_id: str) -> dict[str, Any]:
-        return {"ok": svc.jobs.cancel(job_id)}
-
+    app.include_router(routes.jobs.router)
     # The page shell and assets hold no data and must load before the UI can send the token.
     if static_dir and (static_dir / "index.html").is_file():
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="ui")

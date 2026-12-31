@@ -5,6 +5,7 @@ from . import (
     covr,
     informant,
     interviews,
+    jobs,
     notes,
     progress,
     resources,
@@ -18,4 +19,4 @@ from . import (
     voice,
 )
 
-__all__ = ["accuracy", "covr", "informant", "interviews", "notes", "progress", "resources", "sessions", "settings", "spaces", "status", "transcripts", "tts", "turns", "voice"]
+__all__ = ["accuracy", "covr", "informant", "interviews", "jobs", "notes", "progress", "resources", "sessions", "settings", "spaces", "status", "transcripts", "tts", "turns", "voice"]
