@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import os
 import re
 import subprocess
 import sys
-import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from importlib.metadata import version
@@ -20,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from .. import (
     APP_ID,
@@ -43,22 +40,33 @@ from .. import (
 from .. import settings as paths
 from ..delivery import delivery as measure_delivery
 from ..hubcontract import HubGuard, SecurityHeaders
-from ..jobs import Job, JobError, Jobs, QueueFull
+from ..jobs import Job, JobError, Jobs
 from ..live import Busy, Live
 from ..spaces import BUILTIN_BY_KEY, DIFFICULTY, MODES, QUIZ_FEEDBACK
 from ..store import Store, now
 from ..turn import LOG_NAME, ShadowLog
+from .deps import (
+    MODEL,
+    ModeKey,
+    Services,
+    Strict,
+    covr_call,
+    decode_upload,
+    heard_done,
+    keep_answer,
+    purge_audio,
+    resource_or_404,
+    role_or_404,
+    session_or_404,
+    session_vocab,
+    space_or_404,
+    submit,
+)
 
-MODEL = r"^([A-Za-z0-9._:\[\]-]{1,100})?$"
 PIPER_VOICE = r"^[A-Za-z_]+-[a-z_]+-(low|medium|high)$"
 PHONON_VOICE = r"^[A-Za-z][A-Za-z-]{0,40}$"
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
-ModeKey = Literal["interview", "one_way", "discussion", "teach", "quiz", "pitch", "think_aloud"]
 Short = Field(max_length=200)
-
-
-class Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 class SettingsIn(Strict):
@@ -311,14 +319,6 @@ class SessionPatch(Strict):
     title: str = Field(min_length=1, max_length=120)
 
 
-def _decode(b64: str) -> bytes:
-    try:
-        return base64.b64decode(b64.split(",", 1)[-1], validate=False)
-    except (binascii.Error, ValueError) as e:
-        raise HTTPException(422, "The file couldn't be decoded.") from e
-
-
-KEEP_DAYS = 14  # recordings of sessions never reported go after this long (unless you keep recordings)
 
 
 def default_opener(path: Path, reveal: bool) -> None:
@@ -358,113 +358,48 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     manager (tests pass one with a fake conversation factory). `speech`: microphone + Whisper (tests pass
     one with a fake microphone and transcriber). `covr_app` / `informant_app`: Covr's and The Informant's CLIs
     (tests pass them with fake runners)."""
-    complete_fn = complete or claude.complete
-    job_runner = jobs or Jobs()
-    calls = live or Live(store)
-    mic = speech or voice.Voice(shadow=ShadowLog(paths.data_dir() / LOG_NAME))
-    engines: dict[str, tts.Engine] = {"phonon": phonon or tts.Phonon(), "piper": piper or tts.Piper()}
-    open_fn = opener or default_opener
-    audio_store = audio or voice.AudioStore(paths.data_dir() / "audio")
+    svc = Services(
+        store=store,
+        complete=complete or claude.complete,
+        jobs=jobs or Jobs(),
+        live=live or Live(store),
+        mic=speech or voice.Voice(shadow=ShadowLog(paths.data_dir() / LOG_NAME)),
+        engines={"phonon": phonon or tts.Phonon(), "piper": piper or tts.Piper()},
+        opener=opener or default_opener,
+        audio=audio or voice.AudioStore(paths.data_dir() / "audio"),
+        covr=covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or "")),
+        informant=informant_app or informant.Informant(
+            lambda: informant.folder(store.settings().get("informant_dir") or "")),
+    )
 
     def transcript_dir() -> Path:
         d = store.settings().get("transcript_dir") or ""
         return Path(d) if d else paths.default_transcript_dir()
-    cv_link = covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or ""))
-    inf = informant_app or informant.Informant(lambda: informant.folder(store.settings().get("informant_dir") or ""))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
-        mic.cancel()
-        calls.close_all()
-        store.close()
+        svc.mic.cancel()
+        svc.live.close_all()
+        svc.store.close()
 
     app = FastAPI(title="Questioner API", version=version("questioner"), lifespan=lifespan,
                   docs_url="/docs" if docs else None, redoc_url=None, openapi_url="/openapi.json" if docs else None)
-
-    def space_or_404(space_id: int) -> dict[str, Any]:
-        s = store.space(space_id)
-        if not s:
-            raise HTTPException(404, "No such space.")
-        return s
-
-    def role_or_404(role_id: int) -> dict[str, Any]:
-        r = store.role(role_id)
-        if not r:
-            raise HTTPException(404, "No such interview.")
-        return r
-
-    def resource_or_404(res_id: int) -> dict[str, Any]:
-        r = store.resource(res_id)
-        if not r:
-            raise HTTPException(404, "No such resource.")
-        return r
-
-    def session_or_404(session_id: int) -> dict[str, Any]:
-        s = store.session(session_id)
-        if not s:
-            raise HTTPException(404, "No such session.")
-        return s
-
-    def submit(kind: str, label: str, work, *, lane: str = "write", session_id: int | None = None) -> dict[str, Any]:
-        try:
-            return {"job": job_runner.submit(kind, label, work, lane=lane, session_id=session_id)}
-        except QueueFull as e:
-            raise HTTPException(429, str(e)) from e
+    app.state.services = svc
+    purge_audio(svc)
 
     def drop_recording(session_id: int) -> None:
-        rec = mic.current
+        rec = svc.mic.current
         if rec and rec.session_id == session_id:
-            mic.cancel(rec.id)
-
-    def heard_done(turn_id: int):
-        """Store a re-check's result unless you corrected the answer yourself (it clears Claude's fixes)."""
-        def done(h: voice.Heard) -> None:
-            t = store.turn(turn_id)
-            if t and not t["edited"] and h.text:
-                store.update_turn(turn_id, {"text": h.text, "heard_by": h.model, "doubts": h.doubts, "heard": "",
-                                            "fixes": []})
-        return done
-
-    def keep_answer(rec_id: str, session_id: int, turn_id: int) -> None:
-        """A spoken answer was stored as a turn: keep its audio (on this PC, until the report unless you keep
-        recordings) and re-check it with the accurate model."""
-        rec = mic.take(rec_id)
-        if rec is None:
-            return
-        try:
-            audio_store.save(session_id, turn_id, rec.audio)
-        except OSError:
-            pass  # a full disk mustn't stop the call
-        if store.settings().get("polish", True):
-            mic.polish(rec, heard_done(turn_id))
-
-    def session_vocab(s: dict[str, Any]) -> str:
-        setup = s.get("setup") or {}
-        return voice.vocabulary(" ".join([setup.get("context", ""), *(setup.get("focus") or [])]),
-                                *(r["text"][:20_000] for r in report.session_resources(store, s)),
-                                own=store.settings().get("my_words", ""))
-
-    def purge_audio() -> None:
-        """Recordings go once the report is written (unless you keep them), and after KEEP_DAYS regardless
-        of the report if you don't keep them. Recordings of deleted sessions always go."""
-        keep = bool(store.settings().get("keep_audio"))
-        for sid in audio_store.sessions():
-            s = store.session(sid)
-            folder = audio_store.folder / str(sid)
-            old = (time.time() - folder.stat().st_mtime) > KEEP_DAYS * 86400
-            if not s or (not keep and (s["status"] == "reported" or old)):
-                audio_store.delete_session(sid)
-
-    purge_audio()
+            svc.mic.cancel(rec.id)
 
     def session_detail(s: dict[str, Any]) -> dict[str, Any]:
-        return {"session": s, "turns": store.turns(s["id"]), "segments": store.segments(s["id"]),
-                "busy": calls.busy(s["id"]), "polishing": mic.polisher.busy(s["id"]),
-                "audio_turns": sorted(audio_store.turn_ids(s["id"])), "jobs": job_runner.recent(s["id"])[:5],
-                "covr_exports": store.covr_exports(s["id"]), "notes_exports": store.notes_exports(s["id"]),
-                "questions": store.questions(s["id"]),
-                "space": store.space(s["space_id"]) if s.get("space_id") else None}
+        return {"session": s, "turns": svc.store.turns(s["id"]), "segments": svc.store.segments(s["id"]),
+                "busy": svc.live.busy(s["id"]), "polishing": svc.mic.polisher.busy(s["id"]),
+                "audio_turns": sorted(svc.audio.turn_ids(s["id"])), "jobs": svc.jobs.recent(s["id"])[:5],
+                "covr_exports": svc.store.covr_exports(s["id"]), "notes_exports": svc.store.notes_exports(s["id"]),
+                "questions": svc.store.questions(s["id"]),
+                "space": svc.store.space(s["space_id"]) if s.get("space_id") else None}
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -474,28 +409,28 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.get("/api/status")
     def status() -> dict[str, Any]:
         """Cheap: the UI polls it to notice changes made by background jobs."""
-        s = store.settings()
-        counts = store.one("SELECT (SELECT COUNT(*) FROM spaces WHERE archived = 0) AS spaces,"
+        s = svc.store.settings()
+        counts = svc.store.one("SELECT (SELECT COUNT(*) FROM spaces WHERE archived = 0) AS spaces,"
                            " (SELECT COUNT(*) FROM sessions) AS sessions,"
                            " (SELECT COUNT(*) FROM sessions WHERE status = 'live') AS live") or {}
-        return {"app": APP_ID, "version": version("questioner"), "revision": store.revision(), "counts": counts,
-                "jobs": job_runner.active(), "settings": s,
+        return {"app": APP_ID, "version": version("questioner"), "revision": svc.store.revision(), "counts": counts,
+                "jobs": svc.jobs.active(), "settings": s,
                 "turn_model": claude.choose_turn_model(s.get("turn_model")),
                 "report_model": claude.choose_model(s.get("report_model")), "hub_model": claude.hub_model(),
-                "open_session": store.meta("open_session") or None}
+                "open_session": svc.store.meta("open_session") or None}
 
     @app.post("/api/open-session/done")
     def open_session_done() -> dict[str, Any]:
         """The UI opened the session the CLI asked for (`questioner prepare`): clear the request."""
-        if store.meta("open_session"):
-            store.set_meta("open_session", 0)
+        if svc.store.meta("open_session"):
+            svc.store.set_meta("open_session", 0)
         return {"ok": True}
 
     @app.get("/api/progress")
     def get_progress(space_id: int | None = None) -> dict[str, Any]:
         if space_id is not None:
-            space_or_404(space_id)
-        return progress.progress(store, space_id)
+            space_or_404(svc, space_id)
+        return progress.progress(svc.store, space_id)
 
     @app.get("/api/system")
     def system() -> dict[str, Any]:
@@ -505,11 +440,11 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.get("/api/settings")
     def get_settings() -> dict[str, Any]:
-        return {"settings": store.settings()}
+        return {"settings": svc.store.settings()}
 
     @app.put("/api/settings")
     def put_settings(body: SettingsIn) -> dict[str, Any]:
-        return {"settings": store.save_settings(body.model_dump(exclude_none=True))}
+        return {"settings": svc.store.save_settings(body.model_dump(exclude_none=True))}
 
     @app.get("/api/catalogue")
     def catalogue() -> dict[str, Any]:
@@ -521,7 +456,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     # -- spaces --------------------------------------------------------------------------------
     @app.get("/api/spaces")
     def list_spaces() -> dict[str, Any]:
-        return {"spaces": store.spaces()}
+        return {"spaces": svc.store.spaces()}
 
     @app.post("/api/spaces")
     def add_space(body: SpaceIn) -> dict[str, Any]:
@@ -529,32 +464,32 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         v["rubric"] = [r for r in v["rubric"] if r["name"].strip()]
         v["focus_areas"] = [f.strip()[:80] for f in v["focus_areas"] if f.strip()]
         v["default_mode"] = v["default_mode"] if v["default_mode"] in v["modes"] else v["modes"][0]
-        return {"space": store.add_space(v)}
+        return {"space": svc.store.add_space(v)}
 
     @app.post("/api/spaces/draft")
     def draft_space(body: DraftIn) -> dict[str, Any]:
         """Claude drafts a new space from a one-line description (returned in the job's result, not saved)."""
-        settings = store.settings()
+        settings = svc.store.settings()
 
         def work(job: Job) -> dict[str, Any]:
             job.note("Claude is drafting the space…")
-            r = complete_fn(prompts.draft_space_system(settings.get("spelling", "british")),
+            r = svc.complete(prompts.draft_space_system(settings.get("spelling", "british")),
                             f"<description>\n{body.description}\n</description>", prompts.SpaceDraft,
                             model=claude.choose_turn_model(settings.get("turn_model")), feature="draft-space")
             if r.value is None:
                 raise JobError(r.error or "Drafting failed.")
             return {"draft": r.value.model_dump()}
 
-        return submit("draft", "Drafting a space", work, lane="research")
+        return submit(svc, "draft", "Drafting a space", work, lane="research")
 
     @app.get("/api/spaces/{space_id}")
     def get_space(space_id: int) -> dict[str, Any]:
-        s = space_or_404(space_id)
-        return {"space": s, "resources": store.resources(space_id), "sessions": store.sessions(space_id, limit=50)}
+        s = space_or_404(svc, space_id)
+        return {"space": s, "resources": svc.store.resources(space_id), "sessions": svc.store.sessions(space_id, limit=50)}
 
     @app.put("/api/spaces/{space_id}")
     def put_space(space_id: int, body: SpacePatch) -> dict[str, Any]:
-        s = space_or_404(space_id)
+        s = space_or_404(svc, space_id)
         v = body.model_dump(exclude_none=True)
         if "rubric" in v:
             v["rubric"] = [r for r in v["rubric"] if r["name"].strip()]
@@ -563,141 +498,139 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         modes = v.get("modes", s["modes"])
         if v.get("default_mode", s["default_mode"]) not in modes:
             v["default_mode"] = modes[0]
-        return {"space": store.update_space(space_id, v)}
+        return {"space": svc.store.update_space(space_id, v)}
 
     @app.post("/api/spaces/{space_id}/reset")
     def reset_space(space_id: int) -> dict[str, Any]:
-        s = space_or_404(space_id)
+        s = space_or_404(svc, space_id)
         if s["key"] not in BUILTIN_BY_KEY:
             raise HTTPException(422, "Only built-in spaces can be reset.")
-        return {"space": store.reset_space(space_id)}
+        return {"space": svc.store.reset_space(space_id)}
 
     @app.post("/api/spaces/{space_id}/copy")
     def copy_space(space_id: int) -> dict[str, Any]:
         """Your own copy of a space (with its resources; memory and sessions stay with the original)."""
-        s = space_or_404(space_id)
+        s = space_or_404(svc, space_id)
         v = {k: s[k] for k in ("description", "persona", "modes", "default_mode", "rubric", "focus_areas",
                                "context_label", "turn_model", "report_model", "color")}
         v["name"] = f"{s['name']} (copy)"[:60]
         v["modes"] = [m for m in v["modes"] if m != one_way.MODE] or ["interview"]  # Interview prep only
         v["default_mode"] = v["default_mode"] if v["default_mode"] in v["modes"] else v["modes"][0]
-        new = store.add_space(v)
-        for r in store.resources(space_id):
-            store.add_resource(new["id"], r["title"], r["text"], filename=r["filename"], use_by_default=r["use_by_default"])
-        return {"space": store.space(new["id"])}
+        new = svc.store.add_space(v)
+        for r in svc.store.resources(space_id):
+            svc.store.add_resource(new["id"], r["title"], r["text"], filename=r["filename"], use_by_default=r["use_by_default"])
+        return {"space": svc.store.space(new["id"])}
 
     @app.delete("/api/spaces/{space_id}")
     def delete_space(space_id: int) -> dict[str, Any]:
-        s = space_or_404(space_id)
+        s = space_or_404(svc, space_id)
         if s["builtin"]:
             raise HTTPException(422, "Built-in spaces can be hidden, not deleted.")
-        store.delete_space(space_id)
+        svc.store.delete_space(space_id)
         return {"ok": True}
 
     # -- resources -----------------------------------------------------------------------------
     @app.post("/api/spaces/{space_id}/resources")
     def add_resource(space_id: int, body: ResourceIn) -> dict[str, Any]:
-        space_or_404(space_id)
+        space_or_404(svc, space_id)
         title = body.title.strip() or body.text.strip().splitlines()[0][:60]
-        return {"resource": store.add_resource(space_id, title, body.text.strip(), use_by_default=body.use_by_default)}
+        return {"resource": svc.store.add_resource(space_id, title, body.text.strip(), use_by_default=body.use_by_default)}
 
     @app.post("/api/spaces/{space_id}/resources/upload")
     def upload_resource(space_id: int, body: FileIn) -> dict[str, Any]:
-        space_or_404(space_id)
+        space_or_404(svc, space_id)
         try:
-            text = extract.text_from_file(body.filename, _decode(body.data_base64))
+            text = extract.text_from_file(body.filename, decode_upload(body.data_base64))
         except extract.ExtractError as e:
             raise HTTPException(422, str(e)) from e
         title = body.title.strip() or Path(body.filename).stem
-        return {"resource": store.add_resource(space_id, title, text, filename=body.filename,
+        return {"resource": svc.store.add_resource(space_id, title, text, filename=body.filename,
                                                use_by_default=body.use_by_default)}
 
     @app.put("/api/resources/{res_id}")
     def put_resource(res_id: int, body: ResourcePatch) -> dict[str, Any]:
-        res = resource_or_404(res_id)
+        res = resource_or_404(svc, res_id)
         v = body.model_dump(exclude_none=True)
         if v.get("kind") == "cv" and res.get("role_id"):
-            interviews.set_cv(store, res["role_id"], resource_id=res_id)  # an interview has one CV
-        return {"resource": store.update_resource(res_id, v)}
+            interviews.set_cv(svc.store, res["role_id"], resource_id=res_id)  # an interview has one CV
+        return {"resource": svc.store.update_resource(res_id, v)}
 
     @app.delete("/api/resources/{res_id}")
     def delete_resource(res_id: int) -> dict[str, Any]:
-        resource_or_404(res_id)
-        store.delete_resource(res_id)
+        resource_or_404(svc, res_id)
+        svc.store.delete_resource(res_id)
         return {"ok": True}
 
     # -- sessions ------------------------------------------------------------------------------
     @app.get("/api/sessions")
     def list_sessions(space_id: int | None = None) -> dict[str, Any]:
-        return {"sessions": store.sessions(space_id)}
+        return {"sessions": svc.store.sessions(space_id)}
 
     @app.post("/api/sessions")
     def start_session(body: SessionIn) -> dict[str, Any]:
-        space = space_or_404(body.space_id)
+        space = space_or_404(svc, body.space_id)
         if body.role_id is not None:
-            role_or_404(body.role_id)
+            role_or_404(svc, body.role_id)
         try:
-            s = actions.create_session(store, space, body.mode, body.model_dump(exclude={"space_id", "mode"}))
+            s = actions.create_session(svc.store, space, body.mode, body.model_dump(exclude={"space_id", "mode"}))
         except actions.ActionError as e:
             raise HTTPException(422, str(e)) from e
         if s["mode"] != one_way.MODE:  # one-way has no live call
-            calls.warm(s)
+            svc.live.warm(s)
         out = session_detail(s)
         if body.role_id is not None:
             # Your prepared answers go to Notes as you start practising (new and changed ones only).
             try:
-                out["notes"] = interviews.send_notes(store, body.role_id)
+                out["notes"] = interviews.send_notes(svc.store, body.role_id)
             except (OSError, interviews.InterviewError) as e:
                 out["notes"] = {"available": True, "sent": 0, "reason": f"Couldn't save to Notes: {e}"}
         return out
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: int) -> dict[str, Any]:
-        return session_detail(session_or_404(session_id))
+        return session_detail(session_or_404(svc, session_id))
 
     @app.put("/api/sessions/{session_id}")
     def put_session(session_id: int, body: SessionPatch) -> dict[str, Any]:
-        session_or_404(session_id)
-        return {"session": store.update_session(session_id, {"title": body.title.strip()})}
+        session_or_404(svc, session_id)
+        return {"session": svc.store.update_session(session_id, {"title": body.title.strip()})}
 
     @app.post("/api/sessions/{session_id}/file")
     def file_session(session_id: int, body: FileSessionIn) -> dict[str, Any]:
         """File a practice interview under a company and role (or take it out again)."""
-        session_or_404(session_id)
+        session_or_404(svc, session_id)
         if body.role_id is not None:
-            role_or_404(body.role_id)
-        return {"session": store.update_session(session_id, {"role_id": body.role_id})}
+            role_or_404(svc, body.role_id)
+        return {"session": svc.store.update_session(session_id, {"role_id": body.role_id})}
 
     # -- Interview prep: companies, roles, their resources and likely questions ---------------------
     def iv_space() -> dict[str, Any]:
-        s = interviews.interview_space(store)
+        s = interviews.interview_space(svc.store)
         if not s:
             raise HTTPException(404, "The Interview prep space is missing.")
         return s
 
     def role_detail(role_id: int) -> dict[str, Any]:
-        role = role_or_404(role_id)
+        role = role_or_404(svc, role_id)
         notes_on = notes.inbox() is not None
-        questions = store.prep_questions(role_id)
-        cv = interviews.role_cv(store, role_id)
-        return {"role": role, "resources": store.role_resources(role_id), "questions": questions,
+        questions = svc.store.prep_questions(role_id)
+        cv = interviews.role_cv(svc.store, role_id)
+        return {"role": role, "resources": svc.store.role_resources(role_id), "questions": questions,
                 "cv": interviews.cv_summary(cv),
                 # The CV to offer when this interview has none: your latest, from another interview.
                 "latest_cv": None if cv else interviews.cv_summary(
-                    interviews.latest_cv(store, iv_space()["id"], not_role=role_id)),
-                "stale": interviews.questions_stale(store, role_id, questions),
-                "sessions": store.role_sessions(role_id), "generating": role_id in generating,
+                    interviews.latest_cv(svc.store, iv_space()["id"], not_role=role_id)),
+                "stale": interviews.questions_stale(svc.store, role_id, questions),
+                "sessions": svc.store.role_sessions(role_id), "generating": role_id in svc.generating,
                 "notes": {"available": notes_on, "topic": interviews.notes_topic(role),
-                          "pending": len(interviews.pending_notes(store, role_id)),
+                          "pending": len(interviews.pending_notes(svc.store, role_id)),
                           "reason": "" if notes_on else "Saving to Notes works when Questioner runs inside Orpheus."}}
-
-    generating: set[int] = set()
 
     @app.get("/api/interviews")
     def list_interviews() -> dict[str, Any]:
         space = iv_space()
-        return {"space_id": space["id"], "companies": store.companies(), "unfiled": store.unfiled_sessions(space["id"]),
-                "cv": interviews.cv_summary(interviews.latest_cv(store, space["id"]))}
+        return {"space_id": space["id"], "companies": svc.store.companies(), "unfiled": svc.store.unfiled_sessions(space["id"]),
+                "cv": interviews.cv_summary(interviews.latest_cv(svc.store, space["id"]))}
 
     @app.post("/api/roles")
     def add_role(body: RoleIn) -> dict[str, Any]:
@@ -705,15 +638,15 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         iv_space()
         try:
             if body.covr_application_id:
-                role = covr_call(actions.role_from_covr, store, cv_link, body.covr_application_id, body.details,
+                role = covr_call(actions.role_from_covr, svc.store, svc.covr, body.covr_application_id, body.details,
                                  body.copy_ids, with_cv=body.with_cv)
             else:
-                role = interviews.create_role(store, body.company, body.title, body.details, copy_ids=body.copy_ids,
+                role = interviews.create_role(svc.store, body.company, body.title, body.details, copy_ids=body.copy_ids,
                                               with_cv=body.with_cv)
         except (actions.ActionError, interviews.InterviewError) as e:
             raise HTTPException(422, str(e)) from e
-        if body.file_session_id and store.session(body.file_session_id):
-            store.update_session(body.file_session_id, {"role_id": role["id"]})
+        if body.file_session_id and svc.store.session(body.file_session_id):
+            svc.store.update_session(body.file_session_id, {"role_id": role["id"]})
         return role_detail(role["id"])
 
     @app.get("/api/roles/{role_id}")
@@ -722,130 +655,130 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.put("/api/roles/{role_id}")
     def put_role(role_id: int, body: RolePatch) -> dict[str, Any]:
-        role_or_404(role_id)
-        store.update_role(role_id, body.model_dump(exclude_none=True))
+        role_or_404(svc, role_id)
+        svc.store.update_role(role_id, body.model_dump(exclude_none=True))
         return role_detail(role_id)
 
     @app.delete("/api/roles/{role_id}")
     def delete_role(role_id: int) -> dict[str, Any]:
         """The role, its resources and questions go; its practice interviews stay (unfiled)."""
-        role = role_or_404(role_id)
-        store.delete_role(role_id)
-        if not any(c["id"] == role["company_id"] and c["roles"] for c in store.companies()):
-            store.delete_company(role["company_id"])
+        role = role_or_404(svc, role_id)
+        svc.store.delete_role(role_id)
+        if not any(c["id"] == role["company_id"] and c["roles"] for c in svc.store.companies()):
+            svc.store.delete_company(role["company_id"])
         return {"ok": True}
 
     @app.put("/api/companies/{company_id}")
     def put_company(company_id: int, body: CompanyPatch) -> dict[str, Any]:
-        if not store.company(company_id):
+        if not svc.store.company(company_id):
             raise HTTPException(404, "No such company.")
-        other = store.company_named(body.name)
+        other = svc.store.company_named(body.name)
         if other and other["id"] != company_id:
             raise HTTPException(409, f"There's already a company called {other['name']}.")
-        return {"company": store.update_company(company_id, {"name": " ".join(body.name.split())})}
+        return {"company": svc.store.update_company(company_id, {"name": " ".join(body.name.split())})}
 
     @app.post("/api/roles/{role_id}/resources")
     def add_role_resource(role_id: int, body: ResourceIn) -> dict[str, Any]:
-        role_or_404(role_id)
+        role_or_404(svc, role_id)
         title = body.title.strip() or body.text.strip().splitlines()[0][:60]
         if body.kind == "cv":
-            return {"resource": interviews.set_cv(store, role_id, title=body.title or "CV", text=body.text)}
-        return {"resource": store.add_resource(iv_space()["id"], title, body.text.strip(),
+            return {"resource": interviews.set_cv(svc.store, role_id, title=body.title or "CV", text=body.text)}
+        return {"resource": svc.store.add_resource(iv_space()["id"], title, body.text.strip(),
                                                use_by_default=body.use_by_default, role_id=role_id)}
 
     @app.post("/api/roles/{role_id}/resources/upload")
     def upload_role_resource(role_id: int, body: FileIn) -> dict[str, Any]:
-        role_or_404(role_id)
+        role_or_404(svc, role_id)
         try:
-            text = extract.text_from_file(body.filename, _decode(body.data_base64))
+            text = extract.text_from_file(body.filename, decode_upload(body.data_base64))
         except extract.ExtractError as e:
             raise HTTPException(422, str(e)) from e
         title = body.title.strip() or Path(body.filename).stem
         if body.kind == "cv":
-            return {"resource": interviews.set_cv(store, role_id, title=title, text=text, filename=body.filename)}
-        return {"resource": store.add_resource(iv_space()["id"], title, text, filename=body.filename,
+            return {"resource": interviews.set_cv(svc.store, role_id, title=title, text=text, filename=body.filename)}
+        return {"resource": svc.store.add_resource(iv_space()["id"], title, text, filename=body.filename,
                                                use_by_default=body.use_by_default, role_id=role_id)}
 
     @app.post("/api/roles/{role_id}/resources/copy")
     def copy_role_resource(role_id: int, body: CopyIn) -> dict[str, Any]:
         """Copy a resource from the library (another interview, or a generally useful one) into this role."""
-        role_or_404(role_id)
-        res = resource_or_404(body.resource_id)
+        role_or_404(svc, role_id)
+        res = resource_or_404(svc, body.resource_id)
         if res["space_id"] != iv_space()["id"]:
             raise HTTPException(422, "Only Interview prep resources can be added here.")
-        return {"resource": interviews.copy_resource(store, res, role_id, kind=body.kind)}
+        return {"resource": interviews.copy_resource(svc.store, res, role_id, kind=body.kind)}
 
     @app.get("/api/library")
     def library(q: str = "", role_id: int | None = None) -> dict[str, Any]:
         """Interview prep resources to add from: generally useful first, then newest; searched by title,
         company, role or text."""
-        return {"resources": store.library(iv_space()["id"], q.strip()[:120], exclude_role=role_id)}
+        return {"resources": svc.store.library(iv_space()["id"], q.strip()[:120], exclude_role=role_id)}
 
     @app.post("/api/roles/{role_id}/questions/generate")
     def generate_questions(role_id: int, body: GenerateIn | None = None) -> dict[str, Any]:
         """Claude lists the likely questions (15 the first time, 8 more after that). With replace, the new list
         replaces the questions you haven't answered; answered ones are kept, saved to Notes and removed, or
         removed."""
-        role_or_404(role_id)
+        role_or_404(svc, role_id)
         body = body or GenerateIn()
-        if role_id in generating:
+        if role_id in svc.generating:
             raise HTTPException(409, "Claude is already working on this interview's questions.")
         plan = None
         if body.replace:
             if body.answered == "save":
                 try:
-                    sent = interviews.send_notes(store, role_id)
+                    sent = interviews.send_notes(svc.store, role_id)
                 except OSError as e:
                     raise HTTPException(502, f"Couldn't save to Notes, so nothing was removed: {e}") from e
                 if not sent["available"]:
                     raise HTTPException(409, sent["reason"])
-            plan = interviews.replace_plan(store, role_id, body.answered)
-        generating.add(role_id)
+            plan = interviews.replace_plan(svc.store, role_id, body.answered)
+        svc.generating.add(role_id)
 
         def work(job: Job) -> dict[str, Any]:
             try:
-                return interviews.generate(store, complete_fn, role_id, job=job, replace=plan)
+                return interviews.generate(svc.store, svc.complete, role_id, job=job, replace=plan)
             finally:
-                generating.discard(role_id)
+                svc.generating.discard(role_id)
 
         try:
-            return submit("prep", "Working out the likely questions", work, lane="research")
+            return submit(svc, "prep", "Working out the likely questions", work, lane="research")
         except HTTPException:
-            generating.discard(role_id)
+            svc.generating.discard(role_id)
             raise
 
     @app.post("/api/roles/{role_id}/questions")
     def add_prep(role_id: int, body: PrepIn) -> dict[str, Any]:
-        role_or_404(role_id)
-        return {"question": store.add_prep_question(role_id, " ".join(body.question.split()), mine=True)}
+        role_or_404(svc, role_id)
+        return {"question": svc.store.add_prep_question(role_id, " ".join(body.question.split()), mine=True)}
 
     @app.put("/api/prep/{qid}")
     def put_prep(qid: int, body: PrepPatch) -> dict[str, Any]:
-        if not store.prep_question(qid):
+        if not svc.store.prep_question(qid):
             raise HTTPException(404, "No such question.")
         v = body.model_dump(exclude_none=True)
         if "question" in v:
             v["question"] = " ".join(v["question"].split())
-        return {"question": store.update_prep_question(qid, v)}
+        return {"question": svc.store.update_prep_question(qid, v)}
 
     @app.delete("/api/prep/{qid}")
     def delete_prep(qid: int) -> dict[str, Any]:
-        store.delete_prep_question(qid)
+        svc.store.delete_prep_question(qid)
         return {"ok": True}
 
     @app.post("/api/roles/{role_id}/notes")
     def role_notes(role_id: int) -> dict[str, Any]:
         """Send new and changed answers to Orpheus Notes (one note per role)."""
-        role_or_404(role_id)
+        role_or_404(svc, role_id)
         try:
-            return interviews.send_notes(store, role_id)
+            return interviews.send_notes(svc.store, role_id)
         except OSError as e:
             raise HTTPException(502, f"Couldn't save to Notes: {e}") from e
 
     @app.post("/api/sessions/{session_id}/turn")
     def turn(session_id: int, body: TurnIn) -> StreamingResponse:
         """One turn, streamed as NDJSON events (see live.py)."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] != "live":
             raise HTTPException(409, "This session has ended.")
         if s["mode"] == one_way.MODE:
@@ -853,7 +786,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         if body.kind == "speech" and not body.text.strip():
             raise HTTPException(422, "Say or type something first.")
         try:
-            events = calls.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms,
+            events = svc.live.turn(s, kind=body.kind, text=body.text, spoken=body.spoken, audio_ms=body.audio_ms,
                                 lead_ms=body.lead_ms)
         except Busy as e:
             raise HTTPException(409, str(e)) from e
@@ -861,7 +794,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         def lines() -> Iterator[bytes]:
             for ev in events:
                 if ev["type"] == "user" and body.recording_id:
-                    keep_answer(body.recording_id, session_id, ev["turn"]["id"])
+                    keep_answer(svc, body.recording_id, session_id, ev["turn"]["id"])
                 yield (json.dumps(ev) + "\n").encode()
 
         return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
@@ -869,87 +802,87 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions/{session_id}/answer")
     def answer(session_id: int, body: AnswerIn) -> dict[str, Any]:
         """One-way practice: store a question and your answer. Claude isn't called."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] != "live":
             raise HTTPException(409, "This session has ended.")
         try:
-            turns = one_way.record_answer(store, s, body.question, text=body.text, spoken=body.spoken,
+            turns = one_way.record_answer(svc.store, s, body.question, text=body.text, spoken=body.spoken,
                                           audio_ms=body.audio_ms, lead_ms=body.lead_ms, used_ms=body.used_ms)
         except one_way.OneWayError as e:
             raise HTTPException(409, str(e)) from e
         if body.recording_id:
-            keep_answer(body.recording_id, session_id, turns[1]["id"])
+            keep_answer(svc, body.recording_id, session_id, turns[1]["id"])
         return {"turns": turns}
 
     # -- the transcript's accuracy: fixes, re-checks from recordings, playback ---------------------
     @app.post("/api/sessions/{session_id}/transcript/fix")
     def transcript_fix(session_id: int) -> dict[str, Any]:
         """Claude looks for words the speech model clearly mis-heard and fixes them (each can be undone)."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] == "live":
             raise HTTPException(409, "End the session first.")
 
         def work(job: Job) -> dict[str, Any]:
-            if mic.polisher.busy(session_id):
+            if svc.mic.polisher.busy(session_id):
                 job.note("Waiting for the re-check of your answers…")
-                mic.polisher.wait(session_id)
-            return fixes.run(store, complete_fn, session_id, force=True, job=job)
+                svc.mic.polisher.wait(session_id)
+            return fixes.run(svc.store, svc.complete, session_id, force=True, job=job)
 
-        return submit("fix", "Fixing mis-heard words", work, lane="research", session_id=session_id)
+        return submit(svc, "fix", "Fixing mis-heard words", work, lane="research", session_id=session_id)
 
     @app.delete("/api/turns/{turn_id}/fixes/{n}")
     def undo_fix(turn_id: int, n: int) -> dict[str, Any]:
-        if not store.turn(turn_id):
+        if not svc.store.turn(turn_id):
             raise HTTPException(404, "No such turn.")
         try:
-            return {"turn": fixes.undo(store, turn_id, n)}
+            return {"turn": fixes.undo(svc.store, turn_id, n)}
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
 
     @app.post("/api/sessions/{session_id}/transcript/recheck")
     def transcript_recheck(session_id: int) -> dict[str, Any]:
         """Transcribe the kept recordings again (after changing the model or your words), then fix."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] == "live":
             raise HTTPException(409, "End the session first.")
-        ids = audio_store.turn_ids(session_id)
+        ids = svc.audio.turn_ids(session_id)
         if not ids:
             raise HTTPException(409, "No recordings are kept for this session.")
-        settings = store.settings()
-        vocab = session_vocab(s)
+        settings = svc.store.settings()
+        vocab = session_vocab(svc, s)
 
         def work(job: Job) -> dict[str, Any]:
-            t = mic.polisher.transcriber
+            t = svc.mic.polisher.transcriber
             t.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
-            mic.polisher.wait(session_id)
+            svc.mic.polisher.wait(session_id)
             done = 0
-            for turn_row in store.turns(session_id):
+            for turn_row in svc.store.turns(session_id):
                 if job.cancel.is_set():
                     break
                 if turn_row["id"] not in ids or turn_row["speaker"] != "you" or turn_row["edited"]:
                     continue
-                phrases = audio_store.load(session_id, turn_row["id"])
+                phrases = svc.audio.load(session_id, turn_row["id"])
                 if not phrases:
                     continue
                 job.note(f"Listening to T{turn_row['idx']} again with {t.model_name}…")
                 heard = voice.hear(t, phrases, vocab)
                 if heard:
-                    heard_done(turn_row["id"])(heard)
+                    heard_done(svc, turn_row["id"])(heard)
                     done += 1
             out: dict[str, Any] = {"rechecked": done}
             if settings.get("fix_transcript", True) and done:
                 try:
-                    out.update(fixes.run(store, complete_fn, session_id, job=job))
+                    out.update(fixes.run(svc.store, svc.complete, session_id, job=job))
                 except JobError as e:
                     job.note(f"Skipped fixing mis-heard words: {e}")
             return out
 
-        return submit("recheck", "Re-checking your answers from the recordings", work, session_id=session_id)
+        return submit(svc, "recheck", "Re-checking your answers from the recordings", work, session_id=session_id)
 
     @app.get("/api/turns/{turn_id}/audio")
     def turn_audio(turn_id: int) -> Response:
-        t = store.turn(turn_id)
-        data = audio_store.bytes(t["session_id"], turn_id) if t else None
+        t = svc.store.turn(turn_id)
+        data = svc.audio.bytes(t["session_id"], turn_id) if t else None
         if not data:
             raise HTTPException(404, "No recording is kept for this answer.")
         return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
@@ -957,39 +890,39 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.put("/api/turns/{turn_id}")
     def put_turn(turn_id: int, body: TurnPatch) -> dict[str, Any]:
         """Correct the transcript of one of your turns (speech recognition gets words wrong)."""
-        t = store.turn(turn_id)
+        t = svc.store.turn(turn_id)
         if not t:
             raise HTTPException(404, "No such turn.")
         if t["speaker"] != "you":
             raise HTTPException(422, "Only your own turns can be corrected.")
-        return {"turn": store.update_turn(turn_id, {"text": body.text.strip(), "edited": 1})}
+        return {"turn": svc.store.update_turn(turn_id, {"text": body.text.strip(), "edited": 1})}
 
     def report_job(session_id: int) -> dict[str, Any]:
         def work(job: Job) -> dict[str, Any]:
-            if mic.polisher.busy(session_id):
+            if svc.mic.polisher.busy(session_id):
                 job.note("Re-checking your spoken answers…")
-                mic.polisher.wait(session_id)
-            if store.settings().get("fix_transcript", True):
+                svc.mic.polisher.wait(session_id)
+            if svc.store.settings().get("fix_transcript", True):
                 try:
-                    fixes.run(store, complete_fn, session_id, job=job)
+                    fixes.run(svc.store, svc.complete, session_id, job=job)
                 except JobError as e:
                     job.note(f"Skipped fixing mis-heard words: {e}")
-            out = report.build(store, complete_fn, session_id, job)
-            if not store.settings().get("keep_audio"):
-                audio_store.delete_session(session_id)
+            out = report.build(svc.store, svc.complete, session_id, job)
+            if not svc.store.settings().get("keep_audio"):
+                svc.audio.delete_session(session_id)
             return out
 
-        return submit("report", "Writing your report", work, session_id=session_id)
+        return submit(svc, "report", "Writing your report", work, session_id=session_id)
 
     @app.post("/api/sessions/{session_id}/end")
     def end_session(session_id: int, body: EndIn) -> dict[str, Any]:
-        s = session_or_404(session_id)
-        if calls.busy(session_id):
+        s = session_or_404(svc, session_id)
+        if svc.live.busy(session_id):
             raise HTTPException(409, "Claude is still answering; end the session when it has finished.")
         drop_recording(session_id)
-        calls.close(session_id)
+        svc.live.close(session_id)
         if s["status"] == "live":
-            s = store.update_session(session_id, {"status": "ended", "ended_at": now()}) or s
+            s = svc.store.update_session(session_id, {"status": "ended", "ended_at": now()}) or s
         out = session_detail(s)
         if body.report and s["status"] == "ended":
             out.update(report_job(session_id))
@@ -997,7 +930,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.post("/api/sessions/{session_id}/report")
     def rerun_report(session_id: int) -> dict[str, Any]:
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] == "live":
             raise HTTPException(409, "End the session first.")
         return report_job(session_id)
@@ -1005,43 +938,37 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions/{session_id}/reopen")
     def reopen_session(session_id: int) -> dict[str, Any]:
         """Carry on talking in an ended session (Claude gets the transcript so far)."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if s["status"] != "live":
-            s = store.update_session(session_id, {"status": "live", "ended_at": None}) or s
+            s = svc.store.update_session(session_id, {"status": "live", "ended_at": None}) or s
         return session_detail(s)
 
     @app.delete("/api/sessions/{session_id}")
     def delete_session(session_id: int) -> dict[str, Any]:
-        session_or_404(session_id)
+        session_or_404(svc, session_id)
         drop_recording(session_id)
-        calls.close(session_id)
-        store.delete_session(session_id)
-        audio_store.delete_session(session_id)
+        svc.live.close(session_id)
+        svc.store.delete_session(session_id)
+        svc.audio.delete_session(session_id)
         return {"ok": True}
 
     # -- Covr: start from an application, send answers to its memory --------------------------------
-    def covr_call(fn, *args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except covr.CovrError as e:
-            raise HTTPException(502, str(e)) from e
-
     @app.get("/api/covr")
     def covr_status() -> dict[str, Any]:
-        return cv_link.status()
+        return svc.covr.status()
 
     @app.get("/api/covr/applications")
     def covr_applications() -> dict[str, Any]:
-        return {"applications": covr_call(cv_link.applications)}
+        return {"applications": covr_call(svc.covr.applications)}
 
     @app.post("/api/covr/import")
     def covr_import(body: CovrImportIn) -> dict[str, Any]:
         """A Covr application's job advert, company research and CV become resources of the space
         (updated in place if imported before), ready to tick for a mock interview."""
-        space = space_or_404(body.space_id)
+        space = space_or_404(svc, body.space_id)
         if body.role_id is not None:
-            role_or_404(body.role_id)
-        return covr_call(actions.import_covr_application, store, cv_link, space, body.application_id, body.role_id)
+            role_or_404(svc, body.role_id)
+        return covr_call(actions.import_covr_application, svc.store, svc.covr, space, body.application_id, body.role_id)
 
     # -- The Informant: company research as a resource ----------------------------------------------
     def informant_call(fn, *args, **kwargs):
@@ -1052,12 +979,12 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.get("/api/informant")
     def informant_status() -> dict[str, Any]:
-        return inf.status()
+        return svc.informant.status()
 
     @app.get("/api/informant/saved")
     def informant_saved(fresh: bool = False) -> dict[str, Any]:
         """Companies The Informant has already researched (its index, newest first)."""
-        data = informant_call(inf.saved, fresh=fresh)
+        data = informant_call(svc.informant.saved, fresh=fresh)
         rows = [{k: c.get(k) for k in ("company_number", "name", "status", "website", "description", "sectors",
                                         "generated_at")} | {"title": (c.get("wikipedia") or {}).get("title")
                                                             if isinstance(c.get("wikipedia"), dict) else None}
@@ -1071,44 +998,44 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         q = q.strip()
         if not 2 <= len(q) <= 120:
             raise HTTPException(422, "Type 2 to 120 characters.")
-        return {"results": informant_call(inf.search, q)}
+        return {"results": informant_call(svc.informant.search, q)}
 
     @app.post("/api/informant/use")
     def informant_use(body: CompanyIn) -> dict[str, Any]:
         """A saved profile becomes a resource of the space (updated in place if added before)."""
-        space = space_or_404(body.space_id)
-        profile = informant_call(inf.profile, body.company_number)
+        space = space_or_404(svc, body.space_id)
+        profile = informant_call(svc.informant.profile, body.company_number)
         if not profile:
             raise HTTPException(404, "The Informant has no saved profile for that company.")
-        return actions.add_company_research(store, space, profile, body.role_id)
+        return actions.add_company_research(svc.store, space, profile, body.role_id)
 
     @app.post("/api/informant/lookup")
     def informant_lookup(body: LookupIn) -> dict[str, Any]:
         """Research a company now (a few minutes), then add it as a resource. One at a time."""
-        space = space_or_404(body.space_id)
-        ok, why = informant.check(inf.get_dir())
+        space = space_or_404(svc, body.space_id)
+        ok, why = informant.check(svc.informant.get_dir())
         if not ok:
             raise HTTPException(409, why)
-        if any(j["kind"] == "company" for j in job_runner.active()):
+        if any(j["kind"] == "company" for j in svc.jobs.active()):
             raise HTTPException(409, "A company is already being researched; wait for it to finish.")
 
         def work(job: Job) -> dict[str, Any]:
             job.note("Starting The Informant (it can take a minute to load)…")
             try:
-                result = inf.lookup(body.company_number, website=body.website, progress=job.note, cancel=job.cancel)
+                result = svc.informant.lookup(body.company_number, website=body.website, progress=job.note, cancel=job.cancel)
             except informant.InformantError as e:
                 raise JobError(str(e)) from e
             profile = result.get("profile")
             if not isinstance(profile, dict):
                 raise JobError("The Informant returned no profile.")
-            return actions.add_company_research(store, space, profile, body.role_id)
+            return actions.add_company_research(svc.store, space, profile, body.role_id)
 
-        return submit("company", f"Researching company {body.company_number}", work, lane="lookup")
+        return submit(svc, "company", f"Researching company {body.company_number}", work, lane="lookup")
 
     def answer_items(s: dict[str, Any]) -> list[dict[str, Any]]:
         """The report's answers with the user's exact words (only items where they said something)."""
         rep = s.get("report") or {}
-        by_idx = {t["idx"]: t for t in store.turns(s["id"])}
+        by_idx = {t["idx"]: t for t in svc.store.turns(s["id"])}
         out = []
         for n, it in enumerate(rep.get("items") or [], 1):
             words = [by_idx[i]["text"].strip() for i in it.get("turns") or []
@@ -1122,7 +1049,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions/{session_id}/covr/draft")
     def covr_draft(session_id: int) -> dict[str, Any]:
         """Claude tidies each answer into a memory entry (nothing invented, no placeholders), for review."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if not s.get("report"):
             raise HTTPException(409, "Write the report first.")
         if MODES[s["mode"]].report != "answers":
@@ -1130,30 +1057,30 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         items = answer_items(s)
         if not items:
             raise HTTPException(422, "There are no answers to send.")
-        space = store.space(s["space_id"]) if s.get("space_id") else None
-        settings = store.settings()
+        space = svc.store.space(s["space_id"]) if s.get("space_id") else None
+        settings = svc.store.settings()
         model = claude.choose_model((space or {}).get("report_model") or settings.get("report_model"))
 
         def work(job: Job) -> dict[str, Any]:
             job.note(f"Claude is writing up your answers with {model.replace('claude-', '')}…")
-            r = complete_fn(prompts.covr_draft_system(settings.get("spelling", "british")), prompts.covr_draft_user(items),
+            r = svc.complete(prompts.covr_draft_system(settings.get("spelling", "british")), prompts.covr_draft_user(items),
                             prompts.CovrDraft, model=model, feature="covr-draft")
             if r.value is None:
                 raise JobError(r.error or "Drafting failed.")
             valid = {i["item"] for i in items}
             answers = [a.model_dump() for a in r.value.answers if a.item in valid and a.answer.strip()]
-            store.update_session(session_id, {"covr_draft": {"answers": answers, "model": model, "generated_at": now()}})
+            svc.store.update_session(session_id, {"covr_draft": {"answers": answers, "model": model, "generated_at": now()}})
             return {"session_id": session_id, "answers": len(answers)}
 
-        return submit("covr-draft", "Writing up answers for Covr", work, session_id=session_id)
+        return submit(svc, "covr-draft", "Writing up answers for Covr", work, session_id=session_id)
 
     @app.post("/api/sessions/{session_id}/covr/send")
     def covr_send(session_id: int, body: CovrSendIn) -> dict[str, Any]:
         """Add the reviewed answers to Covr's memory (source "practice"). Each answer goes once."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if body.scope == "application" and not body.application_id:
             raise HTTPException(422, "Pick the Covr application these answers are for.")
-        sent = {e["item"] for e in store.covr_exports(session_id)}
+        sent = {e["item"] for e in svc.store.covr_exports(session_id)}
         again = sorted({i.item for i in body.items} & sent)
         if again:
             raise HTTPException(409, f"Already sent to Covr: answer {', '.join(map(str, again))}.")
@@ -1162,22 +1089,22 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         app_id = body.application_id if body.scope == "application" else None
         facts = [{"question": i.question.strip(), "answer": i.answer.strip(), "scope": body.scope,
                   **({"application_id": app_id} if app_id else {})} for i in body.items]
-        added = covr_call(cv_link.add_facts, facts)
+        added = covr_call(svc.covr.add_facts, facts)
         for i, f in zip(body.items, added + [{}] * (len(body.items) - len(added)), strict=True):
-            store.add_covr_export(session_id, i.item, i.question.strip(), i.answer.strip(), scope=body.scope,
+            svc.store.add_covr_export(session_id, i.item, i.question.strip(), i.answer.strip(), scope=body.scope,
                                   application_id=app_id, fact_id=f.get("id"))
-        return {"covr_exports": store.covr_exports(s["id"])}
+        return {"covr_exports": svc.store.covr_exports(s["id"])}
 
     # -- transcripts: search, save as a file, ask about a session ------------------------------------
     @app.get("/api/transcripts")
     def search_transcripts(q: str = "", space_id: int | None = None) -> dict[str, Any]:
         """Sessions whose transcript contains every word of `q`, with the matching turns."""
-        return {"results": transcripts.search(store, q[:200], space_id)}
+        return {"results": transcripts.search(svc.store, q[:200], space_id)}
 
     @app.post("/api/sessions/{session_id}/transcript/save")
     def save_transcript(session_id: int) -> dict[str, Any]:
-        s = session_or_404(session_id)
-        text = transcripts.markdown(s, store.turns(session_id), name=store.settings().get("name", ""))
+        s = session_or_404(svc, session_id)
+        text = transcripts.markdown(s, svc.store.turns(session_id), name=svc.store.settings().get("name", ""))
         try:
             path = transcripts.save(transcript_dir(), transcripts.filename(s), text)
         except OSError as e:
@@ -1194,41 +1121,41 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
             raise HTTPException(422, "Not a valid path.") from e
         if folder not in path.parents or not path.is_file():
             raise HTTPException(403, "Only transcripts saved by Questioner can be opened.")
-        open_fn(path, body.reveal)
+        svc.opener(path, body.reveal)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/ask")
     def ask(session_id: int, body: AskIn) -> dict[str, Any]:
         """A question about how the session went, answered by Claude from the transcript, report and
         measured delivery. The answer (with quotes checked against the transcript) is stored."""
-        s = session_or_404(session_id)
-        turns = store.turns(session_id)
+        s = session_or_404(svc, session_id)
+        turns = svc.store.turns(session_id)
         if not any(t["speaker"] == "you" and (t.get("text") or "").strip() for t in turns):
             raise HTTPException(422, "There's nothing of yours in this transcript to ask about yet.")
-        if any(j["kind"] == "ask" and j["state"] in ("queued", "running") for j in job_runner.recent(session_id)):
+        if any(j["kind"] == "ask" and j["state"] in ("queued", "running") for j in svc.jobs.recent(session_id)):
             raise HTTPException(409, "Claude is still answering your last question.")
-        space = store.space(s["space_id"]) if s.get("space_id") else None
-        settings = store.settings()
+        space = svc.store.space(s["space_id"]) if s.get("space_id") else None
+        settings = svc.store.settings()
         model = claude.choose_turn_model((space or {}).get("turn_model"), settings.get("turn_model"))
         question = body.question.strip()
 
         def work(job: Job) -> dict[str, Any]:
             job.note("Claude is reading the transcript…")
-            history = [h for h in store.questions(session_id) if h["answer"]]
-            r = complete_fn(prompts.ask_system(space, s["mode"], settings.get("spelling", "british")),
+            history = [h for h in svc.store.questions(session_id) if h["answer"]]
+            r = svc.complete(prompts.ask_system(space, s["mode"], settings.get("spelling", "british")),
                             prompts.ask_user(s, turns, measure_delivery(turns), history, question),
                             prompts.SessionAnswer, model=model, feature="ask")
             if r.value is None:
                 raise JobError(r.error or "Claude couldn't answer.")
             quotes = checked_quotes([q.model_dump() for q in r.value.quotes], turns)
-            qid = store.add_question(session_id, question, r.value.answer.strip(), quotes, model=model)
+            qid = svc.store.add_question(session_id, question, r.value.answer.strip(), quotes, model=model)
             return {"session_id": session_id, "question_id": qid}
 
-        return submit("ask", "Answering your question", work, lane="research", session_id=session_id)
+        return submit(svc, "ask", "Answering your question", work, lane="research", session_id=session_id)
 
     @app.delete("/api/questions/{question_id}")
     def delete_question(question_id: int) -> dict[str, Any]:
-        store.delete_question(question_id)
+        svc.store.delete_question(question_id)
         return {"ok": True}
 
     # -- MyHub Notes ----------------------------------------------------------------------------------
@@ -1239,12 +1166,12 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.post("/api/sessions/{session_id}/notes")
     def save_notes(session_id: int, body: NotesIn) -> dict[str, Any]:
         """Each item appends a section to a MyHub note (topic): one topic segment, or the whole session."""
-        s = session_or_404(session_id)
+        s = session_or_404(svc, session_id)
         if not s.get("report"):
             raise HTTPException(409, "Write the report first: the topics come from it.")
         if not notes.inbox():
             raise HTTPException(503, notes.status()["reason"])
-        segs = {g["idx"]: g for g in store.segments(session_id)}
+        segs = {g["idx"]: g for g in svc.store.segments(session_id)}
         space_tag = notes.tag(s.get("space_name") or "")
         reqs, done = [], []
         for it in body.items:
@@ -1266,12 +1193,12 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         except OSError as e:
             raise HTTPException(503, f"Couldn't write to the notes inbox: {e}") from e
         for idx, topic in done:
-            store.add_notes_export(session_id, idx, topic)
-        return {"notes_exports": store.notes_exports(session_id)}
+            svc.store.add_notes_export(session_id, idx, topic)
+        return {"notes_exports": svc.store.notes_exports(session_id)}
 
     # -- Claude's voice: Phonon / Piper (local neural voices, tts.py) --------------------------------
     def engine_for(name: str) -> tts.Engine:
-        e = engines[name]
+        e = svc.engines[name]
         ok, why = e.available()
         if not ok:
             raise HTTPException(503, why)
@@ -1279,7 +1206,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
 
     @app.get("/api/tts")
     def tts_info() -> dict[str, Any]:
-        return {"engines": [e.info() for e in engines.values()]}
+        return {"engines": [e.info() for e in svc.engines.values()]}
 
     @app.post("/api/tts/prepare")
     def tts_prepare(body: VoiceIdOnly) -> dict[str, Any]:
@@ -1315,44 +1242,44 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     # -- voice: microphone + local speech recognition --------------------------------------------
     @app.get("/api/voice")
     def voice_info() -> dict[str, Any]:
-        ok, why = mic.available()
-        t = mic.transcriber
+        ok, why = svc.mic.available()
+        t = svc.mic.transcriber
         return {"available": ok, "reason": why, "devices": voice.input_devices() if ok else [],
                 "models": [{"id": m, "label": label} for m, label in voice.MODELS],
                 "model": t.model_name, "model_status": t.status, "model_error": t.error,
-                "polish_model": mic.polisher.transcriber.model_name, "polish_status": mic.polisher.transcriber.status,
-                "polish_error": mic.polisher.transcriber.error,
+                "polish_model": svc.mic.polisher.transcriber.model_name, "polish_status": svc.mic.polisher.transcriber.status,
+                "polish_error": svc.mic.polisher.transcriber.error,
                 "recheck_models": [{"id": m, "label": label} for m, label in voice.RECHECK_MODELS],
                 "models_dir": str(voice.models_dir())}
 
     @app.post("/api/voice/prepare")
     def voice_prepare() -> dict[str, Any]:
         """Load the speech model in the background (the first time, it downloads)."""
-        ok, why = mic.available()
+        ok, why = svc.mic.available()
         if not ok:
             raise HTTPException(503, why)
-        settings = store.settings()
-        mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
-        mic.prepare(settings.get("stt_model") or voice.DEFAULT_MODEL, recheck=bool(settings.get("polish", True)))
-        return {"model": mic.transcriber.model_name, "model_status": mic.transcriber.status}
+        settings = svc.store.settings()
+        svc.mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
+        svc.mic.prepare(settings.get("stt_model") or voice.DEFAULT_MODEL, recheck=bool(settings.get("polish", True)))
+        return {"model": svc.mic.transcriber.model_name, "model_status": svc.mic.transcriber.status}
 
     @app.post("/api/voice/start")
     def voice_start(body: VoiceStartIn) -> dict[str, Any]:
-        s = session_or_404(body.session_id)
+        s = session_or_404(svc, body.session_id)
         if s["status"] != "live":
             raise HTTPException(409, "This session has ended.")
-        ok, why = mic.available()
+        ok, why = svc.mic.available()
         if not ok:
             raise HTTPException(503, why)
-        settings = store.settings()
-        mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
-        vocab = session_vocab(s)
+        settings = svc.store.settings()
+        svc.mic.polisher.transcriber.set_model(settings.get("recheck_model") or voice.POLISH_MODEL)
+        vocab = session_vocab(svc, s)
         auto_end, limit_ms = int(settings.get("auto_end_seconds") or voice.AUTO_END_SECONDS), 0
         timed = s["setup"].get(one_way.MODE)
         if timed:  # silence doesn't end a one-way answer; the clock does
             auto_end, limit_ms = 0, timed["answer_seconds"] * 1000
         try:
-            rec = mic.start(s["id"], model=settings.get("stt_model") or voice.DEFAULT_MODEL,
+            rec = svc.mic.start(s["id"], model=settings.get("stt_model") or voice.DEFAULT_MODEL,
                             device=settings.get("input_device") or "", vocab=vocab,
                             auto_end_seconds=auto_end, limit_ms=limit_ms)
         except voice.VoiceError as e:
@@ -1362,33 +1289,33 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     @app.get("/api/voice/state")
     def voice_state() -> dict[str, Any]:
         """Polled while recording: level, speaking, silence, the transcript so far."""
-        rec = mic.current
+        rec = svc.mic.current
         return {"recording": rec.snapshot() if rec else None}
 
     @app.post("/api/voice/stop")
     def voice_stop(body: VoiceIdIn) -> dict[str, Any]:
         """Stop listening and return the answer's text (transcribing the last phrase first)."""
         try:
-            return mic.stop(body.id)
+            return svc.mic.stop(body.id)
         except voice.VoiceError as e:
             raise HTTPException(409, str(e)) from e
 
     @app.post("/api/voice/cancel")
     def voice_cancel(body: VoiceIdIn) -> dict[str, Any]:
-        mic.cancel(body.id)
+        svc.mic.cancel(body.id)
         return {"ok": True}
 
     # -- jobs ----------------------------------------------------------------------------------
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
-        j = job_runner.get(job_id)
+        j = svc.jobs.get(job_id)
         if not j:
             raise HTTPException(404, "No such job (Questioner may have restarted).")
         return {"job": j}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str) -> dict[str, Any]:
-        return {"ok": job_runner.cancel(job_id)}
+        return {"ok": svc.jobs.cancel(job_id)}
 
     # The page shell and assets hold no data and must load before the UI can send the token.
     if static_dir and (static_dir / "index.html").is_file():
