@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import re
-import subprocess
-import sys
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from pathlib import Path
@@ -23,15 +19,12 @@ from .. import (
     informant,
     notes,
     one_way,
-    prompts,
-    transcripts,
     tts,
     voice,
 )
 from .. import settings as paths
-from ..delivery import delivery as measure_delivery
 from ..hubcontract import HubGuard, SecurityHeaders
-from ..jobs import Job, JobError, Jobs
+from ..jobs import Jobs
 from ..live import Live
 from ..store import Store
 from ..turn import LOG_NAME, ShadowLog
@@ -42,7 +35,6 @@ from .deps import (
     purge_audio,
     session_or_404,
     session_vocab,
-    submit,
 )
 
 ANY_VOICE = r"^[A-Za-z][A-Za-z_-]{0,60}$"  # the engine checks it's one of its voices
@@ -78,44 +70,6 @@ class VoiceIdOnly(Strict):
     voice: str = Field(pattern=ANY_VOICE)
 
 
-class AskIn(Strict):
-    question: str = Field(min_length=2, max_length=1000)
-
-
-class OpenIn(Strict):
-    path: str = Field(min_length=1, max_length=600)
-    reveal: bool = False
-
-
-def default_opener(path: Path, reveal: bool) -> None:
-    """Open a saved transcript, or show it in Explorer. An argument list, never a shell."""
-    if sys.platform == "win32":
-        if reveal:
-            subprocess.Popen(["explorer", f"/select,{path}"])  # noqa: S603,S607
-        else:
-            os.startfile(str(path))  # type: ignore[attr-defined]  # noqa: S606
-    else:
-        subprocess.Popen(["xdg-open", str(path.parent if reveal else path)])  # noqa: S603,S607
-
-
-def _norm(text: str) -> str:
-    return " ".join(re.findall(r"[\w']+", text.lower().replace("’", "'")))
-
-
-def checked_quotes(quotes: list[dict[str, Any]], turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep only quotes that really are in the transcript (fixing the turn number if it's wrong)."""
-    texts = {t["idx"]: _norm(t.get("text") or "") for t in turns}
-    out = []
-    for q in quotes:
-        n = _norm(q.get("quote") or "")
-        if len(n) < 3:
-            continue
-        turn = q.get("turn") if n in texts.get(q.get("turn"), "") else next((i for i, t in texts.items() if n in t), None)
-        if turn is not None and not any(o["turn"] == turn and o["quote"] == q["quote"] for o in out):
-            out.append({"turn": turn, "quote": q["quote"].strip()})
-    return out
-
-
 def create_app(store: Store, *, token: str, origins: list[str] | None = None, docs: bool = False,
                static_dir: Path | None = None, complete=None, jobs: Jobs | None = None, live: Live | None = None,
                speech: voice.Voice | None = None, covr_app: covr.Covr | None = None, piper: tts.Piper | None = None,
@@ -131,16 +85,12 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
         live=live or Live(store),
         mic=speech or voice.Voice(shadow=ShadowLog(paths.data_dir() / LOG_NAME)),
         engines={"phonon": phonon or tts.Phonon(), "piper": piper or tts.Piper()},
-        opener=opener or default_opener,
+        opener=opener or routes.transcripts.default_opener,
         audio=audio or voice.AudioStore(paths.data_dir() / "audio"),
         covr=covr_app or covr.Covr(lambda: covr.folder(store.settings().get("covr_dir") or "")),
         informant=informant_app or informant.Informant(
             lambda: informant.folder(store.settings().get("informant_dir") or "")),
     )
-
-    def transcript_dir() -> Path:
-        d = store.settings().get("transcript_dir") or ""
-        return Path(d) if d else paths.default_transcript_dir()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -167,69 +117,7 @@ def create_app(store: Store, *, token: str, origins: list[str] | None = None, do
     app.include_router(routes.covr.router)
     app.include_router(routes.informant.router)
     app.include_router(routes.covr.answers_router)
-    # -- transcripts: search, save as a file, ask about a session ------------------------------------
-    @app.get("/api/transcripts")
-    def search_transcripts(q: str = "", space_id: int | None = None) -> dict[str, Any]:
-        """Sessions whose transcript contains every word of `q`, with the matching turns."""
-        return {"results": transcripts.search(svc.store, q[:200], space_id)}
-
-    @app.post("/api/sessions/{session_id}/transcript/save")
-    def save_transcript(session_id: int) -> dict[str, Any]:
-        s = session_or_404(svc, session_id)
-        text = transcripts.markdown(s, svc.store.turns(session_id), name=svc.store.settings().get("name", ""))
-        try:
-            path = transcripts.save(transcript_dir(), transcripts.filename(s), text)
-        except OSError as e:
-            raise HTTPException(500, f"Couldn't save the transcript: {e}") from e
-        return {"path": str(path), "folder": str(path.parent)}
-
-    @app.post("/api/open")
-    def open_path(body: OpenIn) -> dict[str, Any]:
-        """Open a transcript Questioner saved (or show it in its folder). Only files inside that folder."""
-        folder = transcript_dir().resolve()
-        try:
-            path = Path(body.path).resolve()
-        except OSError as e:
-            raise HTTPException(422, "Not a valid path.") from e
-        if folder not in path.parents or not path.is_file():
-            raise HTTPException(403, "Only transcripts saved by Questioner can be opened.")
-        svc.opener(path, body.reveal)
-        return {"ok": True}
-
-    @app.post("/api/sessions/{session_id}/ask")
-    def ask(session_id: int, body: AskIn) -> dict[str, Any]:
-        """A question about how the session went, answered by Claude from the transcript, report and
-        measured delivery. The answer (with quotes checked against the transcript) is stored."""
-        s = session_or_404(svc, session_id)
-        turns = svc.store.turns(session_id)
-        if not any(t["speaker"] == "you" and (t.get("text") or "").strip() for t in turns):
-            raise HTTPException(422, "There's nothing of yours in this transcript to ask about yet.")
-        if any(j["kind"] == "ask" and j["state"] in ("queued", "running") for j in svc.jobs.recent(session_id)):
-            raise HTTPException(409, "Claude is still answering your last question.")
-        space = svc.store.space(s["space_id"]) if s.get("space_id") else None
-        settings = svc.store.settings()
-        model = claude.choose_turn_model((space or {}).get("turn_model"), settings.get("turn_model"))
-        question = body.question.strip()
-
-        def work(job: Job) -> dict[str, Any]:
-            job.note("Claude is reading the transcript…")
-            history = [h for h in svc.store.questions(session_id) if h["answer"]]
-            r = svc.complete(prompts.ask_system(space, s["mode"], settings.get("spelling", "british")),
-                            prompts.ask_user(s, turns, measure_delivery(turns), history, question),
-                            prompts.SessionAnswer, model=model, feature="ask")
-            if r.value is None:
-                raise JobError(r.error or "Claude couldn't answer.")
-            quotes = checked_quotes([q.model_dump() for q in r.value.quotes], turns)
-            qid = svc.store.add_question(session_id, question, r.value.answer.strip(), quotes, model=model)
-            return {"session_id": session_id, "question_id": qid}
-
-        return submit(svc, "ask", "Answering your question", work, lane="research", session_id=session_id)
-
-    @app.delete("/api/questions/{question_id}")
-    def delete_question(question_id: int) -> dict[str, Any]:
-        svc.store.delete_question(question_id)
-        return {"ok": True}
-
+    app.include_router(routes.transcripts.router)
     # -- MyHub Notes ----------------------------------------------------------------------------------
     @app.get("/api/notes")
     def notes_status() -> dict[str, Any]:

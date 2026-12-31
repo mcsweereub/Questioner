@@ -6,7 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from questioner import cli, transcripts
-from questioner.api.app import checked_quotes, create_app
+from questioner.api.app import create_app
+from questioner.api.routes.transcripts import checked_quotes
 from questioner.jobs import Jobs
 
 from .conftest import AUTH, TOKEN, FakeConversation, space_id
