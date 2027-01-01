@@ -138,7 +138,9 @@ src/questioner/
   tts.py         local voices: Phonon (default) and Piper (download, load, a sentence -> streamed PCM / WAV)
   cli.py         `questioner ... --json` for Claude Code;  skill.md  the skill install-skill writes
   extract.py     text from uploads;  jobs.py  background jobs;  hubcontract.py  hub contract helper
-  api/app.py     FastAPI (the turn endpoint streams NDJSON); api/serve.py = `questioner-api --port N`
+  api/app.py     FastAPI wiring only; api/serve.py = `questioner-api --port N`
+  api/deps.py    the Services the routes are given, and helpers several features use
+  api/routes/    one file per feature: request models + routes (the turn endpoint in turns.py streams NDJSON)
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
 ui/src/          React + Vite: views/ Home, Setup, Call, One-way, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
