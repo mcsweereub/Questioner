@@ -142,9 +142,9 @@ src/questioner/
   api/deps.py    the Services the routes are given, and helpers several features use
   api/routes/    one file per feature: request models + routes (the turn endpoint in turns.py streams NDJSON)
   desktop.py     `questioner-gui`: API on a free port + token, native pywebview window
-ui/src/          React + Vite: views/ Home, Setup, Call, One-way, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
+ui/src/          React + Vite, built to ui/dist/ (the page the backend serves): views/ Home, Setup, Call, One-way, Report, Send to Covr, Progress, Transcript (+ Ask), Space, New space, History, Settings;
                  speech.ts (speech synthesis, sentence by sentence)
-manifest.json    hub contract v1
+manifest.json    hub contract v1: how to start the backend and where the web page is
 ```
 
 ## Run
@@ -240,7 +240,7 @@ This works the same way as Covr and the other modules (`hubcontract.py` is a ver
 - Loopback only, with `/health` open and the token required on everything else (`X-Hub-Token` header only).
 - CORS and framing are allowed only from `HUB_ORIGIN`. Security headers are sent, and `/docs` only appears
   with `--dev`.
-- `initialView` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>`, `progress`, `progress:<space id>`, `transcript:<session id>` or
+- The UI is the web page at `/#token={token}`, which MyHub shows in an iframe. Its `view=` can be `home`, `history`, `settings`, `new-space`, `space:<id>`, `setup:<id>`, `covr:<session id>`, `progress`, `progress:<space id>`, `transcript:<session id>` or
   `session:<id>`.
 - The desktop app uses port 47621 (`QUESTIONER_GUI_PORT`). Data lives in `.questioner_data/`
   (`QUESTIONER_DATA_DIR`).

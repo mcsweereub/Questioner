@@ -1,5 +1,5 @@
-/* Everything is scoped under .qst so the module never restyles the hub around it.
-   Tokens are CSS variables mapped from the shared hub theme (--hub-*, see src/theme.ts), with
+/* Everything is scoped under .qst.
+   Tokens are CSS variables mapped from the shared hub theme (--hub-*, when something sets them), with
    Questioner's own light/dark values (--qst-d-*) as fallbacks. Never hard-code colours in rules.
    The same colour means the same thing everywhere: strong = positive, partial = warning, gap = danger. */
 
