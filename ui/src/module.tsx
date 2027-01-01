@@ -1,20 +1,17 @@
-// The hub contract: a hub imports { QuestionerModule, manifest } and renders the component.
+// Questioner's root component: the API connection and the .qst style scope around <App>. main.tsx renders it.
 import "@fontsource-variable/inter";
 import "@fontsource-variable/source-serif-4";
 import "./styles.css";
-import { useMemo, type CSSProperties } from "react";
+import { useMemo } from "react";
 import { App } from "./App";
 import { ApiContext, createApi } from "./api";
-import { hubVars, type ThemePackage } from "./theme";
 
 export interface HubModuleProps {
   /** Base URL of this app's backend, e.g. http://127.0.0.1:51234 ("" = same origin). */
   apiBase: string;
   /** Session token the backend was started with (sent as X-Hub-Token). */
   token?: string;
-  /** A theme package chosen by the hub (the shared hub theme). Omitted: Questioner's own look. */
-  themePackage?: ThemePackage;
-  /** "light" | "dark" without a theme package; follows the OS when both are omitted. */
+  /** "light" | "dark"; follows the OS when omitted. */
   theme?: "light" | "dark";
   /** Lets the hub open another app's view, e.g. navigate("informant", "/company/09446231"). */
   navigate?: (appId: string, path: string) => void;
@@ -22,15 +19,12 @@ export interface HubModuleProps {
   initialView?: string;
 }
 
-export const manifest = { id: "questioner", name: "Questioner", icon: "mic" } as const;
-
-export function QuestionerModule({ apiBase, token, themePackage, theme, navigate, initialView }: HubModuleProps) {
+export function QuestionerModule({ apiBase, token, theme, navigate, initialView }: HubModuleProps) {
   const api = useMemo(() => createApi(apiBase, token), [apiBase, token]);
-  const vars = useMemo<CSSProperties | undefined>(() => (themePackage ? hubVars(themePackage) : undefined), [themePackage]);
   return (
     <ApiContext.Provider value={api}>
-      {/* All styles are scoped under .qst so the module can't restyle the hub. */}
-      <div className="qst" data-theme={themePackage?.mode ?? theme} style={vars}>
+      {/* All styles are scoped under .qst. */}
+      <div className="qst" data-theme={theme}>
         <App navigate={navigate} initialView={initialView} />
       </div>
     </ApiContext.Provider>

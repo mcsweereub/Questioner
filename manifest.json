@@ -14,7 +14,6 @@
     "startupTimeoutSeconds": 60
   },
   "ui": {
-    "module": { "package": "@hub/questioner-ui", "path": "ui/dist-module/questioner-ui.js", "css": "ui/dist-module/questioner-ui.css", "export": "QuestionerModule" },
     "iframe": { "path": "/#token={token}" }
   }
 }

@@ -3,21 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Questioner UI: a standalone app (dist/) and a hub module (dist-module/).",
-  "main": "dist-module/questioner-ui.js",
-  "types": "src/module.tsx",
-  "exports": {
-    ".": "./dist-module/questioner-ui.js",
-    "./style.css": "./dist-module/questioner-ui.css"
-  },
+  "description": "Questioner UI: the web page the Questioner backend serves (dist/).",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && vite build --mode module",
+    "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit"
-  },
-  "peerDependencies": {
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",
